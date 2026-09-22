@@ -640,9 +640,11 @@ async function collectDeletedEvents(app: App, paths: string[]): Promise<DeletedE
 // Builds the "Done this week" tab's card/subtask groups from the already-
 // collected `items` tree (same data collectOpenAndEvents works from) — no
 // separate vault fetch needed now that both tabs live in one view. A card
-// qualifies (and its full subtask tree — completed and still-open alike —
-// is shown) whenever it or some descendant's ✅ done-date stamp falls within
-// [rangeStart, rangeEnd]; a #deleted node is dropped, subtree and all.
+// qualifies (and is shown, pruned down to just the ancestor chain needed for
+// context plus every node that matches) whenever it or some descendant's ✅
+// done-date stamp falls within [rangeStart, rangeEnd]; a #deleted node is
+// dropped, subtree and all. Siblings with no matching descendant of their own
+// are pruned out — only nodes that matched, or lead to one, survive.
 function collectDoneGroups(
   items: any[],
   vaultName: string,
@@ -675,22 +677,24 @@ function collectDoneGroups(
   for (const card of items) collectChildKeys(card.filePath, card.item.subs);
 
   // renderDoneNode (below, in render()) shows every node in `children`
-  // unconditionally, matched or not — that's the whole point of this tree
-  // (the function's own doc comment: "completed and still-open alike"), so a
-  // self-@uncounted subtask can't just be left in with matched:false the way
-  // an ordinary not-yet-done subtask is — it would still visibly appear as a
-  // row. buildChildren drops it as its own row instead, splicing its own
-  // still-countable children into this level, same flatten-on-exclusion
-  // buildTaskChildren uses on the Open tasks tab. `excluded` here means "an
-  // ancestor already carried @uncounted_children" — it cascades to every
-  // descendant via the OR below (same as #deleted's own filter, just
-  // flattening a row out instead of a hard continue), so buildNode is never
-  // reached for anything inside an excluded subtree. Only the group's own
-  // root is exempt from all of this (see the top-level loop below) — it's
-  // the one node with nowhere to flatten to, so an @uncounted CARD with a
-  // matching descendant still shows as an unmatched header row for that
-  // descendant's context, exactly like an ordinary still-open card already
-  // does today.
+  // unconditionally, so buildChildren only keeps a node when buildNode
+  // confirms it matched itself or has a matching descendant somewhere below
+  // it — everything else (an unmatched sibling with no matching descendant
+  // of its own) is pruned out entirely rather than rendered as a stray
+  // unmatched row. A self-@uncounted subtask can't just be left in with
+  // matched:false the way an ordinary not-yet-done subtask is — it would
+  // still visibly appear as a row. buildChildren drops it as its own row
+  // instead, splicing its own still-countable children into this level, same
+  // flatten-on-exclusion buildTaskChildren uses on the Open tasks tab.
+  // `excluded` here means "an ancestor already carried @uncounted_children"
+  // — it cascades to every descendant via the OR below (same as #deleted's
+  // own filter, just flattening a row out instead of a hard continue), so
+  // buildNode is never reached for anything inside an excluded subtree. Only
+  // the group's own root is exempt from all of this (see the top-level loop
+  // below) — it's the one node with nowhere to flatten to, so an @uncounted
+  // CARD with a matching descendant still shows as an unmatched header row
+  // for that descendant's context, exactly like an ordinary still-open card
+  // already does today.
   const buildChildren = (filePath: string, subs: any[], excluded: boolean): DoneNode[] => {
     const result: DoneNode[] = [];
     for (const sub of subs || []) {
@@ -698,7 +702,8 @@ function collectDoneGroups(
       if (excluded || isUncountedText(sub.text)) {
         result.push(...buildChildren(filePath, sub.subs, excluded || isUncountedChildrenText(sub.text)));
       } else {
-        result.push(buildNode(filePath, sub));
+        const built = buildNode(filePath, sub);
+        if (built) result.push(built);
       }
     }
     return result;
@@ -711,10 +716,14 @@ function collectDoneGroups(
   // (self-check-only) verdict. Only this node's *own* @uncounted_children
   // matters for what its children see; an ancestor's already-decided
   // exclusion is handled entirely by buildChildren before this is ever
-  // reached, so it isn't threaded through here at all.
-  const buildNode = (filePath: string, node: any): DoneNode => {
+  // reached, so it isn't threaded through here at all. Returns null when
+  // neither this node nor anything below it matched — the caller (either
+  // buildChildren or the top-level loop) drops it, which is what prunes
+  // unmatched branches out of the tree.
+  const buildNode = (filePath: string, node: any): DoneNode | null => {
     const date = matchDate(node);
     const children = buildChildren(filePath, node.subs, isUncountedChildrenText(node.text));
+    if (!date && children.length === 0) return null;
 
     return {
       filePath,
@@ -733,15 +742,13 @@ function collectDoneGroups(
     return max;
   };
 
-  const containsMatch = (node: DoneNode): boolean => node.matched || node.children.some(containsMatch);
-
   const groups: DoneGroup[] = [];
   for (const card of items) {
     const key = `${card.filePath}::${card.item.line}`;
     if (childKeys.has(key)) continue;
     if ((card.item.tags ?? []).some((t: string) => normalizeTag(t) === "deleted")) continue;
     const root = buildNode(card.filePath, card.item);
-    if (!containsMatch(root)) continue;
+    if (!root) continue;
     groups.push({ root, maxDate: maxDateOf(root) });
   }
 
@@ -1527,7 +1534,7 @@ export class KanbanStatisticsView extends ItemView {
             ageCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${AGE_COL_W};min-width:${AGE_COL_W};max-width:${AGE_COL_W};`;
 
             const taskCell = row.createEl("td");
-            taskCell.style.cssText = `padding:8px 10px 8px ${10 + depth * 18}px;`;
+            taskCell.style.cssText = `padding:8px 10px 8px ${10 + depth * 18}px;white-space:nowrap;overflow:hidden;`;
             const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
             checkboxEl.disabled = true;
             checkboxEl.checked = isRoot ? false : node.checked;
@@ -1537,7 +1544,17 @@ export class KanbanStatisticsView extends ItemView {
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${
               hasChildren ? "cursor:pointer;" : "visibility:hidden;"
             }`;
-            const textSpan = taskCell.createSpan({ attr: { style: isRoot ? "font-weight:600;" : "" } });
+            // Abbreviated to a single line — a long task line otherwise wraps
+            // and blows out the row height; ellipsis keeps every row the same
+            // height instead. calc() carves out the checkbox + toggle's own
+            // width so the ellipsis doesn't fall under them.
+            const textSpan = taskCell.createSpan({
+              attr: {
+                style: `display:inline-block;max-width:calc(100% - 44px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;${
+                  isRoot ? "font-weight:600;" : ""
+                }`,
+              },
+            });
             textSpan.innerHTML = node.displayHtml;
 
             const subCell = row.createEl("td", { text: hasChildren ? String(node.children.length) : "" });
@@ -1619,17 +1636,25 @@ export class KanbanStatisticsView extends ItemView {
             dayCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${DAY_COL_W};min-width:${DAY_COL_W};max-width:${DAY_COL_W};`;
 
             const taskCell = row.createEl("td");
-            taskCell.style.cssText = `padding:8px 10px 8px ${10 + node.depth * 18}px;`;
+            taskCell.style.cssText = `padding:8px 10px 8px ${10 + node.depth * 18}px;white-space:nowrap;overflow:hidden;`;
             const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
             checkboxEl.disabled = true;
             checkboxEl.checked = node.matched;
             checkboxEl.style.cssText = "margin-right:6px;vertical-align:middle;cursor:default;";
             const hasChildren = node.children.length > 0;
-            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "▶" : "" });
+            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "▼" : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${
               hasChildren ? "cursor:pointer;" : "visibility:hidden;"
             }`;
-            const textSpan = taskCell.createSpan({ attr: { style: isRoot ? "font-weight:600;" : "" } });
+            // Abbreviated to a single line — see the matching comment on
+            // renderTaskNode's textSpan for why.
+            const textSpan = taskCell.createSpan({
+              attr: {
+                style: `display:inline-block;max-width:calc(100% - 44px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;${
+                  isRoot ? "font-weight:600;" : ""
+                }`,
+              },
+            });
             textSpan.innerHTML = node.displayHtml;
 
             const subCell = row.createEl("td", { text: hasChildren ? String(node.children.length) : "" });
@@ -1645,7 +1670,12 @@ export class KanbanStatisticsView extends ItemView {
               void this.openSource(node.filePath, node.line);
             });
 
-            const rendered: RenderedRow = { row, children: [], expanded: false };
+            // Every node left in this tree after collectDoneGroups' pruning
+            // either matched itself or leads to one, so start fully expanded
+            // — nothing in it is irrelevant, and requiring a click per level
+            // to reveal a subtask done in the period defeats the point of
+            // the tab. The toggle still lets someone collapse it back down.
+            const rendered: RenderedRow = { row, children: [], expanded: hasChildren };
             for (const child of node.children) {
               rendered.children.push(renderDoneNode(child, false));
             }

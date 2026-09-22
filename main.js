@@ -6397,7 +6397,9 @@ function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
       if (excluded || isUncountedText(sub.text)) {
         result.push(...buildChildren(filePath, sub.subs, excluded || isUncountedChildrenText(sub.text)));
       } else {
-        result.push(buildNode(filePath, sub));
+        const built = buildNode(filePath, sub);
+        if (built)
+          result.push(built);
       }
     }
     return result;
@@ -6405,6 +6407,8 @@ function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
   const buildNode = (filePath, node) => {
     const date = matchDate(node);
     const children = buildChildren(filePath, node.subs, isUncountedChildrenText(node.text));
+    if (!date && children.length === 0)
+      return null;
     return {
       filePath,
       line: node.line,
@@ -6421,7 +6425,6 @@ function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
       max = Math.max(max, maxDateOf(c));
     return max;
   };
-  const containsMatch = (node) => node.matched || node.children.some(containsMatch);
   const groups = [];
   for (const card of items) {
     const key = `${card.filePath}::${card.item.line}`;
@@ -6430,7 +6433,7 @@ function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
     if ((card.item.tags ?? []).some((t) => normalizeTag(t) === "deleted"))
       continue;
     const root = buildNode(card.filePath, card.item);
-    if (!containsMatch(root))
+    if (!root)
       continue;
     groups.push({ root, maxDate: maxDateOf(root) });
   }
@@ -6996,7 +6999,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
             const ageCell = row.createEl("td", { text: isOpen ? ageDays === null ? "\u2014" : String(ageDays) : "" });
             ageCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${AGE_COL_W};min-width:${AGE_COL_W};max-width:${AGE_COL_W};`;
             const taskCell = row.createEl("td");
-            taskCell.style.cssText = `padding:8px 10px 8px ${10 + depth * 18}px;`;
+            taskCell.style.cssText = `padding:8px 10px 8px ${10 + depth * 18}px;white-space:nowrap;overflow:hidden;`;
             const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
             checkboxEl.disabled = true;
             checkboxEl.checked = isRoot ? false : node.checked;
@@ -7004,7 +7007,11 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
             const hasChildren = node.children.length > 0;
             const toggleSpan = taskCell.createSpan({ text: hasChildren ? "\u25B6" : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${hasChildren ? "cursor:pointer;" : "visibility:hidden;"}`;
-            const textSpan = taskCell.createSpan({ attr: { style: isRoot ? "font-weight:600;" : "" } });
+            const textSpan = taskCell.createSpan({
+              attr: {
+                style: `display:inline-block;max-width:calc(100% - 44px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;${isRoot ? "font-weight:600;" : ""}`
+              }
+            });
             textSpan.innerHTML = node.displayHtml;
             const subCell = row.createEl("td", { text: hasChildren ? String(node.children.length) : "" });
             subCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;color:var(--kb-text);opacity:.7;width:${SUB_COL_W};min-width:${SUB_COL_W};max-width:${SUB_COL_W};`;
@@ -7065,15 +7072,19 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
             const dayCell = row.createEl("td", { text: node.matched && node.date ? dayLabel(node.date, today) : "\u2014" });
             dayCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${DAY_COL_W};min-width:${DAY_COL_W};max-width:${DAY_COL_W};`;
             const taskCell = row.createEl("td");
-            taskCell.style.cssText = `padding:8px 10px 8px ${10 + node.depth * 18}px;`;
+            taskCell.style.cssText = `padding:8px 10px 8px ${10 + node.depth * 18}px;white-space:nowrap;overflow:hidden;`;
             const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
             checkboxEl.disabled = true;
             checkboxEl.checked = node.matched;
             checkboxEl.style.cssText = "margin-right:6px;vertical-align:middle;cursor:default;";
             const hasChildren = node.children.length > 0;
-            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "\u25B6" : "" });
+            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "\u25BC" : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${hasChildren ? "cursor:pointer;" : "visibility:hidden;"}`;
-            const textSpan = taskCell.createSpan({ attr: { style: isRoot ? "font-weight:600;" : "" } });
+            const textSpan = taskCell.createSpan({
+              attr: {
+                style: `display:inline-block;max-width:calc(100% - 44px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;${isRoot ? "font-weight:600;" : ""}`
+              }
+            });
             textSpan.innerHTML = node.displayHtml;
             const subCell = row.createEl("td", { text: hasChildren ? String(node.children.length) : "" });
             subCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;color:var(--kb-text);opacity:.7;width:${SUB_COL_W};min-width:${SUB_COL_W};max-width:${SUB_COL_W};`;
@@ -7086,7 +7097,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
               e.preventDefault();
               void this.openSource(node.filePath, node.line);
             });
-            const rendered = { row, children: [], expanded: false };
+            const rendered = { row, children: [], expanded: hasChildren };
             for (const child of node.children) {
               rendered.children.push(renderDoneNode(child, false));
             }
