@@ -2196,7 +2196,16 @@ async function archiveToSection(
       // board card), not a plain part of this one — see the createdDate strip
       // further down, which must leave such subtasks untouched.
       const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-      parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+      // A promoted subtask (own kanban tag) under a recurring parent that is
+      // cycling back to Recurrent keeps its tag, so it stays its own live
+      // card instead of silently vanishing from the board. Only plain
+      // (non-@recurrent) subtasks qualify; a recurrent one still has its tag
+      // stripped (see the phantom-card note below).
+      const keepOwnTag = idx !== mainLineNum - 1 && hasRecurrentInBlock && hadOwnKanbanTag &&
+        !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
+      if (!keepOwnTag) {
+        parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+      }
       parsed.orderDigits = null;
       const repeatSpec = extractRepeatSpec(lines[idx]);
       // Re-arm this line on archive when it's "@recurrent" AND either a
@@ -2281,7 +2290,18 @@ async function archiveToSection(
     };
     recurse(subLines);
 
-    if (_isTopLevel && !hasRecurrentInBlock) {
+    if (_isTopLevel && !hasRecurrentInBlock && tickMain && hasUnchecked(subLines)) {
+      // Open descendants (e.g. ">"/"^" dependents) must stay open and keep
+      // their parent line in place: moving the block into the "> " callout
+      // would un-parent them (losing the demote triangle) and bury open work.
+      // So the card is only stamped "#archived" (replacing its Done tag).
+      const mainParsed = parseTaskLine(lines[mainIdx]);
+      const archivedNorm = normalizeTag(ARCHIVED_TAG);
+      const doneIdx = mainParsed.tags.findIndex((t) => normalizeTag(t) === config.normDone);
+      if (doneIdx >= 0) mainParsed.tags[doneIdx] = ARCHIVED_TAG;
+      else if (!mainParsed.tags.some((t) => normalizeTag(t) === archivedNorm)) mainParsed.tags.push(ARCHIVED_TAG);
+      lines[mainIdx] = serializeTaskLine(mainParsed);
+    } else if (_isTopLevel && !hasRecurrentInBlock) {
       // Move the whole card + its descendants into a collapsible "Archived"
       // callout at the end of the document, creating it if needed. The "-"
       // after the callout type makes it foldable and collapsed by default.

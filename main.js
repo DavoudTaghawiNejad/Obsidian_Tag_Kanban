@@ -1473,7 +1473,10 @@ async function archiveToSection(app, filePath, mainLineNum, subLines, config, _i
         return;
       const parsed = parseTaskLine(lines[idx]);
       const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-      parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+      const keepOwnTag = idx !== mainLineNum - 1 && hasRecurrentInBlock && hadOwnKanbanTag && !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
+      if (!keepOwnTag) {
+        parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+      }
       parsed.orderDigits = null;
       const repeatSpec = extractRepeatSpec(lines[idx]);
       if (keepRecurring && config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent) && (_isTopLevel || repeatSpec !== null)) {
@@ -1513,7 +1516,16 @@ async function archiveToSection(app, filePath, mainLineNum, subLines, config, _i
       }
     };
     recurse(subLines);
-    if (_isTopLevel && !hasRecurrentInBlock) {
+    if (_isTopLevel && !hasRecurrentInBlock && tickMain && hasUnchecked(subLines)) {
+      const mainParsed = parseTaskLine(lines[mainIdx]);
+      const archivedNorm = normalizeTag(ARCHIVED_TAG);
+      const doneIdx = mainParsed.tags.findIndex((t) => normalizeTag(t) === config.normDone);
+      if (doneIdx >= 0)
+        mainParsed.tags[doneIdx] = ARCHIVED_TAG;
+      else if (!mainParsed.tags.some((t) => normalizeTag(t) === archivedNorm))
+        mainParsed.tags.push(ARCHIVED_TAG);
+      lines[mainIdx] = serializeTaskLine(mainParsed);
+    } else if (_isTopLevel && !hasRecurrentInBlock) {
       const mainParsedForMatch = parseTaskLine(lines[mainIdx]);
       const blockLines = lines.slice(mainIdx, endIdx + 1).map((l) => `> ${l}`);
       lines.splice(mainIdx, endIdx - mainIdx + 1);
