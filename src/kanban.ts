@@ -2616,7 +2616,17 @@ function nearestTaggedAncestor(stack: any[], config: KanbanConfig): any | null {
 // Cached per file by getCachedFileEntries; only config.normKanban (the
 // configured column tag list) affects this function's output, so the cache
 // only needs invalidating when that list changes, not on every render.
-function parseFileEntries(lines: string[], filePath: string, config: KanbanConfig): any[] {
+// `isEntry` decides which popped stack entries become top-level results —
+// by default, anything carrying its own kanban column tag (a board card).
+// collectArchivedItems swaps in its own predicate to recover archived cards,
+// which have had their column tags stripped (see archiveToSection).
+function parseFileEntries(
+  lines: string[],
+  filePath: string,
+  config: KanbanConfig,
+  isEntry: (e: any) => boolean = (e) =>
+    e.item.tags.some((t: string) => matchesKanbanTag(t, config.normKanban))
+): any[] {
   const fileItems: any[] = [];
 
   const LIST_RE = /^(\s*)(?:[-*+]|\d+[\.\)]|-\s*\[\s*\])\s+/;
@@ -2665,12 +2675,7 @@ function parseFileEntries(lines: string[], filePath: string, config: KanbanConfi
         stack[stack.length - 1].col >= col
       ) {
         const p = stack.pop();
-        if (
-          p.item.tags.some((t: string) =>
-            matchesKanbanTag(t, config.normKanban)
-          )
-        )
-          fileItems.push(p);
+        if (isEntry(p)) fileItems.push(p);
       }
       if (tags.some((t: string) => matchesKanbanTag(t, config.normKanban))) {
         const parsed = parseOrderComment(hMatch[2]);
@@ -2707,12 +2712,7 @@ function parseFileEntries(lines: string[], filePath: string, config: KanbanConfi
       stack[stack.length - 1].col >= col
     ) {
       const p = stack.pop();
-      if (
-        p.item.tags.some((t: string) =>
-          matchesKanbanTag(t, config.normKanban)
-        )
-      )
-        fileItems.push(p);
+      if (isEntry(p)) fileItems.push(p);
     }
 
     const entry: any = {
@@ -2756,10 +2756,7 @@ function parseFileEntries(lines: string[], filePath: string, config: KanbanConfi
 
   while (stack.length) {
     const e = stack.pop();
-    if (
-      e.item.tags.some((t: string) => matchesKanbanTag(t, config.normKanban))
-    )
-      fileItems.push(e);
+    if (isEntry(e)) fileItems.push(e);
   }
 
   return fileItems.map((e) => {
@@ -2832,6 +2829,54 @@ export async function collectItems(
   }
 
   return allItems;
+}
+
+// Archived cards no longer carry a kanban column tag (archiveToSection strips
+// it), so collectItems can't see them — but statistics must still count them
+// as done work. Recovers each one as a collectItems-shaped entry (with
+// `archived: true`), full subtree included:
+//   - a root-level card moved into the "> [!note]- Archived" callout (its
+//     "> " prefix is stripped in memory only, so line numbers stay exact);
+//   - a root-level card stamped "#archived" in place (archived while open
+//     descendants still sit beneath it).
+// Root-level only: a nested "#archived" subtask is already part of its live
+// parent's tree in collectItems, and anything still carrying a kanban tag is
+// already a collectItems entry. Not cached, never written back.
+export async function collectArchivedItems(
+  app: App,
+  targetFilePaths: string[],
+  config: KanbanConfig
+): Promise<any[]> {
+  const archivedNorm = normalizeTag(ARCHIVED_TAG);
+  const result: any[] = [];
+  for (const filePath of targetFilePaths) {
+    const lines = await getCachedFileLines(app, filePath);
+    const calloutIdx = lines.findIndex((l) => l.trim() === ARCHIVE_CALLOUT_HEADER);
+    const hasArchivedTag = lines.some((l) => extractTags(l).some((t) => normalizeTag(t) === archivedNorm));
+    if (calloutIdx < 0 && !hasArchivedTag) continue;
+
+    // 1-based line numbers of the callout's body (the contiguous ">" lines
+    // after its header), matching parseFileEntries' item.line.
+    const calloutLines = new Set<number>();
+    const view = lines.slice();
+    if (calloutIdx >= 0) {
+      view[calloutIdx] = "";
+      for (let i = calloutIdx + 1; i < lines.length && /^\s*>/.test(lines[i]); i++) {
+        view[i] = lines[i].replace(/^\s*>\s?/, "");
+        calloutLines.add(i + 1);
+      }
+    }
+
+    const isArchivedRoot = (e: any) =>
+      e.hierarchy_level === 0 &&
+      !e.item.tags.some((t: string) => matchesKanbanTag(t, config.normKanban)) &&
+      (calloutLines.has(e.item.line) || e.item.tags.some((t: string) => normalizeTag(t) === archivedNorm));
+
+    for (const e of parseFileEntries(view, filePath, config, isArchivedRoot)) {
+      result.push({ ...e, archived: true, state: "collapsed" });
+    }
+  }
+  return result;
 }
 
 export function groupByColumns(items: any[], config: KanbanConfig) {

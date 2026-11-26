@@ -1700,7 +1700,7 @@ function nearestTaggedAncestor(stack, config) {
   }
   return null;
 }
-function parseFileEntries(lines, filePath, config) {
+function parseFileEntries(lines, filePath, config, isEntry = (e) => e.item.tags.some((t) => matchesKanbanTag(t, config.normKanban))) {
   const fileItems = [];
   const LIST_RE = /^(\s*)(?:[-*+]|\d+[\.\)]|-\s*\[\s*\])\s+/;
   const CODE_RE = /^[\s]*```/;
@@ -1737,9 +1737,7 @@ function parseFileEntries(lines, filePath, config) {
       const tags = extractTags(hMatch[2]);
       while (stack.length && stack[stack.length - 1].col >= col) {
         const p = stack.pop();
-        if (p.item.tags.some(
-          (t) => matchesKanbanTag(t, config.normKanban)
-        ))
+        if (isEntry(p))
           fileItems.push(p);
       }
       if (tags.some((t) => matchesKanbanTag(t, config.normKanban))) {
@@ -1766,9 +1764,7 @@ function parseFileEntries(lines, filePath, config) {
     const parsed = parseOrderComment(trim);
     while (stack.length && stack[stack.length - 1].col >= col) {
       const p = stack.pop();
-      if (p.item.tags.some(
-        (t) => matchesKanbanTag(t, config.normKanban)
-      ))
+      if (isEntry(p))
         fileItems.push(p);
     }
     const entry = {
@@ -1804,7 +1800,7 @@ function parseFileEntries(lines, filePath, config) {
   }
   while (stack.length) {
     const e = stack.pop();
-    if (e.item.tags.some((t) => matchesKanbanTag(t, config.normKanban)))
+    if (isEntry(e))
       fileItems.push(e);
   }
   return fileItems.map((e) => {
@@ -1851,6 +1847,31 @@ async function collectItems(app, targetFilePaths, config) {
     }
   }
   return allItems;
+}
+async function collectArchivedItems(app, targetFilePaths, config) {
+  const archivedNorm = normalizeTag(ARCHIVED_TAG);
+  const result = [];
+  for (const filePath of targetFilePaths) {
+    const lines = await getCachedFileLines(app, filePath);
+    const calloutIdx = lines.findIndex((l) => l.trim() === ARCHIVE_CALLOUT_HEADER);
+    const hasArchivedTag = lines.some((l) => extractTags(l).some((t) => normalizeTag(t) === archivedNorm));
+    if (calloutIdx < 0 && !hasArchivedTag)
+      continue;
+    const calloutLines = /* @__PURE__ */ new Set();
+    const view = lines.slice();
+    if (calloutIdx >= 0) {
+      view[calloutIdx] = "";
+      for (let i = calloutIdx + 1; i < lines.length && /^\s*>/.test(lines[i]); i++) {
+        view[i] = lines[i].replace(/^\s*>\s?/, "");
+        calloutLines.add(i + 1);
+      }
+    }
+    const isArchivedRoot = (e) => e.hierarchy_level === 0 && !e.item.tags.some((t) => matchesKanbanTag(t, config.normKanban)) && (calloutLines.has(e.item.line) || e.item.tags.some((t) => normalizeTag(t) === archivedNorm));
+    for (const e of parseFileEntries(view, filePath, config, isArchivedRoot)) {
+      result.push({ ...e, archived: true, state: "collapsed" });
+    }
+  }
+  return result;
 }
 function groupByColumns(items, config) {
   const columns = Object.fromEntries(
@@ -6211,7 +6232,7 @@ function collectOpenAndEvents(items, config, vaultName) {
   const PARKED_EXCLUDED_TAGS = /* @__PURE__ */ new Set([config.normLater, config.normRecurrent, ...config.normMaybeSomeday]);
   const OPEN_EXCLUDED_TAGS = /* @__PURE__ */ new Set([config.normDone, ...PARKED_EXCLUDED_TAGS]);
   const excludedKeys = /* @__PURE__ */ new Set();
-  const visitForEvents = (node, ancestors, filePath, excluded) => {
+  const visitForEvents = (node, ancestors, filePath, excluded, isArchivedCard = false) => {
     if (isDeletedNode(node))
       return;
     const selfExcluded = excluded || isUncountedNode(node);
@@ -6225,7 +6246,7 @@ function collectOpenAndEvents(items, config, vaultName) {
         createdDate: extractCreatedDate(node.text),
         doneDate: extractDoneDate(node.text),
         title,
-        isOwnCard: norms.some((t) => config.normKanban.includes(t)),
+        isOwnCard: isArchivedCard || norms.some((t) => config.normKanban.includes(t)),
         checked,
         ancestors,
         excludedFromNew: norms.some((t) => PARKED_EXCLUDED_TAGS.has(t))
@@ -6300,14 +6321,14 @@ function collectOpenAndEvents(items, config, vaultName) {
     collectChildKeys(card.filePath, card.item.subs);
   for (const card of items) {
     if (!childKeys.has(`${card.filePath}::${card.item.line}`)) {
-      visitForEvents(card.item, [], card.filePath, false);
+      visitForEvents(card.item, [], card.filePath, false, !!card.archived);
     }
   }
   const openCards = [];
   for (const card of items) {
     const key = `${card.filePath}::${card.item.line}`;
     const norms = card.item.tags.map(normalizeTag);
-    if (!norms.some((t) => OPEN_EXCLUDED_TAGS.has(t)) && !isUncountedNode(card.item) && !excludedKeys.has(key)) {
+    if (!card.archived && !norms.some((t) => OPEN_EXCLUDED_TAGS.has(t)) && !isUncountedNode(card.item) && !excludedKeys.has(key)) {
       const kidsExcluded = isUncountedChildrenNode(card.item);
       const subCounts = countSubs(card.item.subs, kidsExcluded);
       const createdDate = extractCreatedDate(card.item.text);
@@ -6860,7 +6881,10 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       await stampMissingCreatedDates(this.app, paths, config);
       await moveCheckedCardsToDone(this.app, paths, config);
       await expandUncountedShorthand(this.app, paths);
-      const items = await collectItems(this.app, paths, config);
+      const items = [
+        ...await collectItems(this.app, paths, config),
+        ...await collectArchivedItems(this.app, paths, config)
+      ];
       const { events, openCards } = collectOpenAndEvents(items, config, vaultName);
       const deletedEvents = await collectDeletedEvents(this.app, paths);
       const today = startOfToday();

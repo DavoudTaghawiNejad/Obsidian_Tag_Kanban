@@ -3,6 +3,7 @@ import KanbanPlugin from "./main";
 import {
   buildColorCSS,
   buildConfig,
+  collectArchivedItems,
   collectItems,
   expandUncountedShorthand,
   formatInlineEmphasis,
@@ -403,7 +404,10 @@ function collectOpenAndEvents(
   // recursion the way it can everywhere else.
   const excludedKeys = new Set<string>();
 
-  const visitForEvents = (node: any, ancestors: HoverParent[], filePath: string, excluded: boolean) => {
+  // isArchivedCard: an archived top-level card (see collectArchivedItems) —
+  // its kanban tag was stripped on archive, but it is still a card in its own
+  // right, so its events count at card granularity like any Done card's.
+  const visitForEvents = (node: any, ancestors: HoverParent[], filePath: string, excluded: boolean, isArchivedCard = false) => {
     if (isDeletedNode(node)) return;
     const selfExcluded = excluded || isUncountedNode(node);
     if (selfExcluded) excludedKeys.add(`${filePath}::${node.line}`);
@@ -415,7 +419,7 @@ function collectOpenAndEvents(
         createdDate: extractCreatedDate(node.text),
         doneDate: extractDoneDate(node.text),
         title,
-        isOwnCard: norms.some((t: string) => config.normKanban.includes(t)),
+        isOwnCard: isArchivedCard || norms.some((t: string) => config.normKanban.includes(t)),
         checked,
         ancestors,
         excludedFromNew: norms.some((t: string) => PARKED_EXCLUDED_TAGS.has(t)),
@@ -518,7 +522,7 @@ function collectOpenAndEvents(
   // in `items` relative to the promoted card's own entry.
   for (const card of items) {
     if (!childKeys.has(`${card.filePath}::${card.item.line}`)) {
-      visitForEvents(card.item, [], card.filePath, false);
+      visitForEvents(card.item, [], card.filePath, false, !!card.archived);
     }
   }
 
@@ -531,6 +535,7 @@ function collectOpenAndEvents(
     const key = `${card.filePath}::${card.item.line}`;
     const norms = card.item.tags.map(normalizeTag);
     if (
+      !card.archived &&
       !norms.some((t) => OPEN_EXCLUDED_TAGS.has(t)) &&
       !isUncountedNode(card.item) &&
       !excludedKeys.has(key)
@@ -1324,7 +1329,13 @@ export class KanbanStatisticsView extends ItemView {
       // page shouldn't depend on the board having normalized it first either.
       await expandUncountedShorthand(this.app, paths);
 
-      const items = await collectItems(this.app, paths, config);
+      // Archived cards are finished work: merged in so they count toward
+      // every done/new statistic and the Done tab exactly like a Done card
+      // (collectOpenAndEvents keeps them out of Open tasks).
+      const items = [
+        ...(await collectItems(this.app, paths, config)),
+        ...(await collectArchivedItems(this.app, paths, config)),
+      ];
       const { events, openCards } = collectOpenAndEvents(items, config, vaultName);
       const deletedEvents = await collectDeletedEvents(this.app, paths);
 
