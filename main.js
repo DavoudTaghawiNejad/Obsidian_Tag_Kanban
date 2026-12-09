@@ -1294,43 +1294,64 @@ async function moveToColumn(app, filePath, lineNum, originalTags, targetTag, isD
     return false;
   }
 }
+function resetSubLineForRecurrence(parsed, rawLine, config) {
+  let changed = false;
+  if (parsed.checked === true) {
+    const repeatSpec = extractRepeatSpec(rawLine);
+    if (repeatSpec) {
+      const completedOn = parsed.doneDate ? new Date(parsed.doneDate + "T00:00:00") : new Date();
+      parsed.date = formatDateAnnotation(nextRepeatDate(completedOn, repeatSpec));
+    }
+    parsed.checked = false;
+    parsed.doneDate = null;
+    parsed.tags = parsed.tags.filter((t) => normalizeTag(t) !== config.normDone);
+    changed = true;
+  }
+  const hasOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
+  if (!hasOwnKanbanTag && parsed.createdDate) {
+    parsed.createdDate = null;
+    changed = true;
+  }
+  return changed;
+}
+function resetSubtreeForRecurrence(lines, subs, config) {
+  let changed = false;
+  const walk = (list) => {
+    for (const sub of list ?? []) {
+      const idx = sub.line - 1;
+      if (idx >= 0 && idx < lines.length) {
+        const parsed = parseTaskLine(lines[idx]);
+        if (parsed.tags.some(isArchivedTag))
+          continue;
+        if (resetSubLineForRecurrence(parsed, lines[idx], config)) {
+          lines[idx] = serializeTaskLine(parsed);
+          changed = true;
+        }
+      }
+      if (sub.subs?.length)
+        walk(sub.subs);
+    }
+  };
+  walk(subs);
+  return changed;
+}
+function entryAtLine(lines, filePath, config, lineNum) {
+  return parseFileEntries(lines, filePath, config, (e) => e.item.line === lineNum)[0] ?? null;
+}
+function returnsUnderRecurringCard(lineText, parentRef, config) {
+  if (!config.normRecurrent || !parentRef)
+    return false;
+  if (!parentRef.item.tags.some((t) => normalizeTag(t) === config.normRecurrent))
+    return false;
+  const hasWorkingTrigger = (text) => hasRecurrentAnnotation(text, config.normRecurrent) && hasValidTriggers(text, config.normRecurrent);
+  return hasWorkingTrigger(lineText) || hasWorkingTrigger(parentRef.item.text);
+}
 async function uncheckSubtasks(app, filePath, subs, config) {
   if (!subs || !subs.length)
     return false;
   try {
     const { tFile, lines } = await readFileLines(app, filePath);
-    let changed = false;
-    const recurse = (list) => {
-      for (const sub of list) {
-        const idx = sub.line - 1;
-        if (idx >= 0 && idx < lines.length) {
-          const parsed = parseTaskLine(lines[idx]);
-          const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-          let lineChanged = false;
-          if (parsed.checked === true) {
-            const repeatSpec = extractRepeatSpec(lines[idx]);
-            if (repeatSpec) {
-              const completedOn = parsed.doneDate ? new Date(parsed.doneDate + "T00:00:00") : new Date();
-              parsed.date = formatDateAnnotation(nextRepeatDate(completedOn, repeatSpec));
-            }
-            parsed.checked = false;
-            parsed.doneDate = null;
-            lineChanged = true;
-          }
-          if (!hadOwnKanbanTag && parsed.createdDate) {
-            parsed.createdDate = null;
-            lineChanged = true;
-          }
-          if (lineChanged) {
-            lines[idx] = serializeTaskLine(parsed);
-            changed = true;
-          }
-        }
-        if (sub.subs?.length)
-          recurse(sub.subs);
-      }
-    };
-    recurse(subs);
+    const changed = resetSubtreeForRecurrence(lines, subs, config);
     if (changed)
       await writeFileLines(app, tFile, lines);
     return changed;
@@ -1517,54 +1538,62 @@ function findArchivedTitleLine(lines, calloutIdx, plainTitle, indent) {
 }
 async function archiveToSection(app, filePath, mainLineNum, subLines, config, _isTopLevel = true, tickMain = true, keepRecurring = true) {
   try {
-    let archiveLine = function(idx, tickBox) {
+    let archiveLine = function(idx, tickBox, underArchived = false) {
       if (idx < 0 || idx >= lines.length)
         return;
       const parsed = parseTaskLine(lines[idx]);
+      const isMain = idx === mainLineNum - 1;
       const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-      const keepOwnTag = idx !== mainLineNum - 1 && hasRecurrentInBlock && hadOwnKanbanTag && !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
+      const keepOwnTag = !isMain && hasRecurrentInBlock && hadOwnKanbanTag && !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
       if (!keepOwnTag) {
         parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
       }
       parsed.orderDigits = null;
       const repeatSpec = extractRepeatSpec(lines[idx]);
-      if (keepRecurring && config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent) && (_isTopLevel || repeatSpec !== null)) {
+      if (keepRecurring && config.normRecurrent && !underArchived && hasRecurrentAnnotation(lines[idx], config.normRecurrent) && (_isTopLevel || repeatSpec !== null || isMain && returnsToRecurrent)) {
         hasRecurrentInBlock = true;
         const completedOn = parsed.doneDate ? new Date(parsed.doneDate + "T00:00:00") : new Date();
         if (parsed.checked !== null)
           parsed.checked = false;
-        if (_isTopLevel)
+        if (_isTopLevel && isMain)
           parsed.tags.push(config.recurrentColumn);
         parsed.date = repeatSpec ? formatDateAnnotation(nextRepeatDate(completedOn, repeatSpec)) : null;
         parsed.createdDate = null;
+        lines[idx] = serializeTaskLine(parsed);
+      } else if (isMain && returnsToRecurrent) {
+        hasRecurrentInBlock = true;
+        resetSubLineForRecurrence(parsed, lines[idx], config);
         lines[idx] = serializeTaskLine(parsed);
       } else if (tickBox && parsed.checked !== null) {
         parsed.checked = true;
         lines[idx] = serializeTaskLine(parsed);
       } else {
-        if (!tickBox && hasRecurrentInBlock && parsed.checked === true) {
-          parsed.checked = false;
-          parsed.doneDate = null;
-        }
-        if (!tickBox && hasRecurrentInBlock && !hadOwnKanbanTag) {
-          parsed.createdDate = null;
+        if (!tickBox && hasRecurrentInBlock && !underArchived) {
+          resetSubLineForRecurrence(parsed, lines[idx], config);
         }
         lines[idx] = serializeTaskLine(parsed);
       }
     };
     const { tFile, lines } = await readFileLines(app, filePath);
     let hasRecurrentInBlock = false;
+    const returnsToRecurrent = !_isTopLevel && keepRecurring && returnsUnderRecurringCard(
+      lines[mainLineNum - 1] ?? "",
+      entryAtLine(lines, filePath, config, mainLineNum)?.parentRef ?? null,
+      config
+    );
     const mainIdx = mainLineNum - 1;
     const endIdx = (maxSubLine(subLines) || mainLineNum) - 1;
     archiveLine(mainIdx, tickMain);
-    const recurse = (subs) => {
+    const recurse = (subs, underArchived) => {
       for (const sub of subs) {
-        archiveLine(sub.line - 1, false);
+        const idx = sub.line - 1;
+        const archived = underArchived || idx >= 0 && idx < lines.length && parseTaskLine(lines[idx]).tags.some(isArchivedTag);
+        archiveLine(idx, false, archived);
         if (sub.subs?.length)
-          recurse(sub.subs);
+          recurse(sub.subs, archived);
       }
     };
-    recurse(subLines);
+    recurse(subLines, false);
     if (_isTopLevel && !hasRecurrentInBlock && tickMain && hasUnchecked(subLines)) {
       const mainParsed = parseTaskLine(lines[mainIdx]);
       const archivedNorm = normalizeTag(ARCHIVED_TAG);
@@ -1640,6 +1669,8 @@ async function promoteSubToChild(app, filePath, subLineNum, parentTag, parentDig
       }
       if (normParent === config.normRecurrent) {
         applyRecurrentTrigger(parsed, config.normRecurrent, triggerAnnotation);
+        if (parsed.checked === true)
+          parsed.checked = false;
       }
       if (parentCard && !parsed.date) {
         const dm = parentCard.item.text.match(/@\d{4}-\d{2}-\d{2}/);
@@ -1648,6 +1679,9 @@ async function promoteSubToChild(app, filePath, subLineNum, parentTag, parentDig
       }
       parsed.orderDigits = newCalc.digits;
       lines[subLineNum - 1] = serializeTaskLine(parsed);
+      if (normParent === config.normRecurrent) {
+        resetSubtreeForRecurrence(lines, entryAtLine(lines, filePath, config, subLineNum)?.item.subs ?? [], config);
+      }
       await writeFileLines(app, tFile, lines);
       if (expandOnPromote)
         pendingForceExpand.add(forceExpandKey(filePath, subLineNum));
@@ -4057,7 +4091,10 @@ async function tagUntaggedRecurrentCards(app, paths, config) {
         continue;
       const parsed = parseTaskLine(lines[i]);
       parsed.tags.push(config.recurrentColumn);
+      if (parsed.checked === true)
+        parsed.checked = false;
       lines[i] = serializeTaskLine(parsed);
+      resetSubtreeForRecurrence(lines, entryAtLine(lines, filePath, config, i + 1)?.item.subs ?? [], config);
       if (!hasValidTriggers(lines[i], config.normRecurrent)) {
         const n = new Date();
         const skipStr = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
@@ -5121,9 +5158,15 @@ function attachListeners(boardEl, config, app, refresh) {
     const { tFile, lines } = await readFileLines(app, filePath);
     if (lineNum < 1 || lineNum > lines.length)
       return;
+    const entry = entryAtLine(lines, filePath, config, lineNum);
+    const returnsToRecurrent = returnsUnderRecurringCard(lines[lineNum - 1], entry?.parentRef ?? null, config);
     const parsed = parseTaskLine(lines[lineNum - 1]);
     parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+    if (returnsToRecurrent)
+      resetSubLineForRecurrence(parsed, lines[lineNum - 1], config);
     lines[lineNum - 1] = serializeTaskLine(parsed);
+    if (returnsToRecurrent)
+      resetSubtreeForRecurrence(lines, entry?.item.subs ?? [], config);
     if (config.normRecurrent && hasRecurrentAnnotation(lines[lineNum - 1], config.normRecurrent)) {
       const n = new Date();
       const skipStr = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;

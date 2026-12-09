@@ -1929,53 +1929,95 @@ async function moveToColumn(
   }
 }
 
-// Uncheck any completed subtasks (recursively), and strip the created-date off
-// any of them that aren't their own card (no kanban tag of their own — a
-// "promoted" subtask with its own tag is a card in its own right and is left
-// untouched), so a recurring card that's manually dragged back to the
-// recurrent column starts its next occurrence fresh — the same reset
-// archiveToSection applies to a recurring card's subtasks when it cycles back
-// via completion+archive instead of a plain drag (see archiveLine there).
+// Resets one subtask line (already parsed from `rawLine`, mutated in place)
+// for the next occurrence of the recurring card it belongs to — the reset
+// every route back into Recurrent applies (see resetSubtreeForRecurrence and
+// archiveLine). A checked line is unchecked and loses its done-date; if it
+// carries its own "@repeat:N<unit>" interval, its next-fire date is advanced
+// off the occurrence that just finished first. Only checked lines reach that
+// advance, so an intra-Recurrent reorder (whose subtasks are already
+// unchecked) never re-advances a date. A promoted subtask that was completed
+// as its own card carries the Done tag; that tag is dropped too, or it would
+// sit unchecked in the Done column. The created-date is stripped off any line
+// that isn't its own card (no kanban tag of its own) — it's parked in
+// Recurrent with its card, not open work. Returns whether anything changed.
+function resetSubLineForRecurrence(parsed: TaskLine, rawLine: string, config: KanbanConfig): boolean {
+  let changed = false;
+  if (parsed.checked === true) {
+    const repeatSpec = extractRepeatSpec(rawLine);
+    if (repeatSpec) {
+      const completedOn = parsed.doneDate ? new Date(parsed.doneDate + "T00:00:00") : new Date();
+      parsed.date = formatDateAnnotation(nextRepeatDate(completedOn, repeatSpec));
+    }
+    parsed.checked = false;
+    parsed.doneDate = null;
+    parsed.tags = parsed.tags.filter((t) => normalizeTag(t) !== config.normDone);
+    changed = true;
+  }
+  const hasOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
+  if (!hasOwnKanbanTag && parsed.createdDate) {
+    parsed.createdDate = null;
+    changed = true;
+  }
+  return changed;
+}
+
+// Applies resetSubLineForRecurrence to every line of a `{line, subs}` subtree,
+// in memory. A subtask put away with the order-subtasks dialog's "Archive
+// done" (#archived) is left exactly as it is — checked and hidden — along
+// with everything beneath it. Returns whether any line changed.
+function resetSubtreeForRecurrence(lines: string[], subs: any[], config: KanbanConfig): boolean {
+  let changed = false;
+  const walk = (list: any[]) => {
+    for (const sub of list ?? []) {
+      const idx = sub.line - 1;
+      if (idx >= 0 && idx < lines.length) {
+        const parsed = parseTaskLine(lines[idx]);
+        if (parsed.tags.some(isArchivedTag)) continue;
+        if (resetSubLineForRecurrence(parsed, lines[idx], config)) {
+          lines[idx] = serializeTaskLine(parsed);
+          changed = true;
+        }
+      }
+      if (sub.subs?.length) walk(sub.subs);
+    }
+  };
+  walk(subs);
+  return changed;
+}
+
+// The parse-tree entry (see parseFileEntries) for the list line at 1-based
+// `lineNum`, whether or not it carries a kanban tag — gives its live subtree
+// (`item.subs`) and its nearest card-bearing ancestor (`parentRef`).
+function entryAtLine(lines: string[], filePath: string, config: KanbanConfig, lineNum: number): any | null {
+  return parseFileEntries(lines, filePath, config, (e) => e.item.line === lineNum)[0] ?? null;
+}
+
+// Whether a promoted subtask (`lineText`) whose own column tag is being
+// stripped lands back inside a recurring card in Recurrent — i.e. it returns
+// to Recurrent and must be reset for the next occurrence. `parentRef` is its
+// nearest card-bearing ancestor (see parseFileEntries). Either the subtask
+// recurs on its own trigger, or the card it returns to does. A plain one-shot
+// subtask of an untriggered container is deliberately excluded: unchecked,
+// popOrphanedRecurrentSubs would push it straight back into Due on every
+// render.
+function returnsUnderRecurringCard(lineText: string, parentRef: any, config: KanbanConfig): boolean {
+  if (!config.normRecurrent || !parentRef) return false;
+  if (!parentRef.item.tags.some((t: string) => normalizeTag(t) === config.normRecurrent)) return false;
+  const hasWorkingTrigger = (text: string) =>
+    hasRecurrentAnnotation(text, config.normRecurrent) && hasValidTriggers(text, config.normRecurrent);
+  return hasWorkingTrigger(lineText) || hasWorkingTrigger(parentRef.item.text);
+}
+
+// Resets a card's subtasks on disk (see resetSubtreeForRecurrence) when it's
+// dragged back to the Recurrent column, so its next occurrence starts fresh —
+// the same reset archiveToSection applies when it cycles back via
+// completion+archive instead (see archiveLine there).
 async function uncheckSubtasks(app: App, filePath: string, subs: any[], config: KanbanConfig): Promise<boolean> {
   if (!subs || !subs.length) return false;
   try {
     const { tFile, lines } = await readFileLines(app, filePath);
-    let changed = false;
-    const recurse = (list: any[]) => {
-      for (const sub of list) {
-        const idx = sub.line - 1;
-        if (idx >= 0 && idx < lines.length) {
-          const parsed = parseTaskLine(lines[idx]);
-          const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-          let lineChanged = false;
-          if (parsed.checked === true) {
-            // A recurring subtask (its own "@repeat:N<unit>") cycles here just
-            // like the completion+archive path (see archiveLine): advance its
-            // next-fire date off the occurrence that just finished, then reset.
-            // Only checked subtasks reach this, so an intra-Recurrent reorder
-            // (whose subtasks are already unchecked) never re-advances a date.
-            const repeatSpec = extractRepeatSpec(lines[idx]);
-            if (repeatSpec) {
-              const completedOn = parsed.doneDate ? new Date(parsed.doneDate + "T00:00:00") : new Date();
-              parsed.date = formatDateAnnotation(nextRepeatDate(completedOn, repeatSpec));
-            }
-            parsed.checked = false;
-            parsed.doneDate = null;
-            lineChanged = true;
-          }
-          if (!hadOwnKanbanTag && parsed.createdDate) {
-            parsed.createdDate = null;
-            lineChanged = true;
-          }
-          if (lineChanged) {
-            lines[idx] = serializeTaskLine(parsed);
-            changed = true;
-          }
-        }
-        if (sub.subs?.length) recurse(sub.subs);
-      }
-    };
-    recurse(subs);
+    const changed = resetSubtreeForRecurrence(lines, subs, config);
     if (changed) await writeFileLines(app, tFile, lines);
     return changed;
   } catch (e: any) {
@@ -2260,20 +2302,36 @@ async function archiveToSection(
     // tag stripped like any other archived subtask.
     let hasRecurrentInBlock = false;
 
-    function archiveLine(idx: number, tickBox: boolean) {
+    // A promoted card archived on its own drops its column tag and so falls
+    // back inside the card above it. When that's a recurring card sitting in
+    // Recurrent, it has returned to Recurrent and is reset for the next
+    // occurrence like any other route back there (see
+    // returnsUnderRecurringCard) — without this, a weekday-only recurring
+    // subtask ("@recurrent @tue", no "@repeat" interval to re-arm it below)
+    // stayed [x], re-fired checked, and went straight on to Done every time.
+    const returnsToRecurrent = !_isTopLevel && keepRecurring && returnsUnderRecurringCard(
+      lines[mainLineNum - 1] ?? "",
+      entryAtLine(lines, filePath, config, mainLineNum)?.parentRef ?? null,
+      config
+    );
+
+    // `underArchived`: this line, or one of its ancestors, was put away with
+    // the order-subtasks dialog's "Archive done" (#archived) — it's left
+    // checked and hidden rather than reset for the next occurrence.
+    function archiveLine(idx: number, tickBox: boolean, underArchived = false) {
       if (idx < 0 || idx >= lines.length) return;
       const parsed = parseTaskLine(lines[idx]);
+      const isMain = idx === mainLineNum - 1;
       // Captured before the filter below strips it: a subtask carrying its own
       // kanban tag is a "promoted" card in its own right (rendered as its own
-      // board card), not a plain part of this one — see the createdDate strip
-      // further down, which must leave such subtasks untouched.
+      // board card), not a plain part of this one.
       const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
       // A promoted subtask (own kanban tag) under a recurring parent that is
       // cycling back to Recurrent keeps its tag, so it stays its own live
       // card instead of silently vanishing from the board. Only plain
       // (non-@recurrent) subtasks qualify; a recurrent one still has its tag
       // stripped (see the phantom-card note below).
-      const keepOwnTag = idx !== mainLineNum - 1 && hasRecurrentInBlock && hadOwnKanbanTag &&
+      const keepOwnTag = !isMain && hasRecurrentInBlock && hadOwnKanbanTag &&
         !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
       if (!keepOwnTag) {
         parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
@@ -2286,13 +2344,13 @@ async function archiveToSection(
       // included. Commit c80bc6b had gated the whole thing on _isTopLevel, which
       // left completed recurring subtasks stuck [x] with a stale past date; the
       // "@repeat" clause is what lets them cycle again at any nesting depth.
-      // (A weekday-only "@recurrent @tue" *subtask* archived on its own still
-      // isn't re-armed here — no interval to advance — matching c80bc6b's
-      // conservatism for non-interval subtasks.)
+      // A promoted "@recurrent" subtask without an interval (e.g. weekday-only
+      // "@recurrent @tue") archived on its own is re-armed only when it
+      // returns under a recurring card in Recurrent (returnsToRecurrent).
       if (
-        keepRecurring && config.normRecurrent &&
+        keepRecurring && config.normRecurrent && !underArchived &&
         hasRecurrentAnnotation(lines[idx], config.normRecurrent) &&
-        (_isTopLevel || repeatSpec !== null)
+        (_isTopLevel || repeatSpec !== null || (isMain && returnsToRecurrent))
       ) {
         hasRecurrentInBlock = true;
         // Interval-based recurrence: push the next-fire date out by the repeat interval,
@@ -2309,8 +2367,10 @@ async function archiveToSection(
         // subtask stays nested under its container — the #recurrent tag is what
         // made a leftover-"@recurrent" subtask resurface as a phantom card
         // (c80bc6b); triggerRecurrentSubs re-fires a real one in place off its
-        // freshly-advanced @date.
-        if (_isTopLevel) parsed.tags.push(config.recurrentColumn);
+        // freshly-advanced @date. `_isTopLevel` describes the archived card,
+        // not this line, so the main-line check is what keeps a recurring
+        // subtask of a top-level card from getting the tag too.
+        if (_isTopLevel && isMain) parsed.tags.push(config.recurrentColumn);
         parsed.date = repeatSpec ? formatDateAnnotation(nextRepeatDate(completedOn, repeatSpec)) : null;
         // Skip date is intentionally left untouched here: it was already stamped with
         // today when the card fired into Due, and that stamp is what stops same-day
@@ -2324,27 +2384,26 @@ async function archiveToSection(
         // the next render backfills a fresh date for the new cycle.
         parsed.createdDate = null;
         lines[idx] = serializeTaskLine(parsed);
+      } else if (isMain && returnsToRecurrent) {
+        // A plain promoted subtask (no "@recurrent" of its own) returning
+        // under a triggered recurring card: part of that card's next
+        // occurrence, so it's reset like the card's other subtasks rather
+        // than ticked, and its own subtree follows (hasRecurrentInBlock).
+        hasRecurrentInBlock = true;
+        resetSubLineForRecurrence(parsed, lines[idx], config);
+        lines[idx] = serializeTaskLine(parsed);
       } else if (tickBox && parsed.checked !== null) {
         parsed.checked = true;
         lines[idx] = serializeTaskLine(parsed);
       } else {
         // Subtask line (tickBox is always false for these calls, from recurse()
-        // below). A completed plain subtask (no @recurrent annotation of its
-        // own) resets to open when the recurring parent cycles back, so the
-        // next occurrence starts fresh.
-        if (!tickBox && hasRecurrentInBlock && parsed.checked === true) {
-          parsed.checked = false;
-          parsed.doneDate = null;
-        }
-        // Any subtask that isn't its own card (no kanban tag of its own —
-        // see hadOwnKanbanTag above) is parked wherever the recurring parent
-        // is, not open work in its own right, so its created-date is
-        // stripped right along with the parent's — whether or not it was
-        // just reset from checked above — so it isn't wrongly counted as
-        // "newly opened" while still parked in Recurrent. A promoted
-        // subtask (its own card) is left untouched here.
-        if (!tickBox && hasRecurrentInBlock && !hadOwnKanbanTag) {
-          parsed.createdDate = null;
+        // below). When the recurring card it belongs to cycles back, it's
+        // reset for the next occurrence (see resetSubLineForRecurrence):
+        // unchecked, and its created-date stripped unless it's still its own
+        // card (keepOwnTag above) — it's parked in Recurrent with the card,
+        // not open work in its own right.
+        if (!tickBox && hasRecurrentInBlock && !underArchived) {
+          resetSubLineForRecurrence(parsed, lines[idx], config);
         }
         lines[idx] = serializeTaskLine(parsed);
       }
@@ -2354,13 +2413,16 @@ async function archiveToSection(
     const endIdx = (maxSubLine(subLines) || mainLineNum) - 1;
 
     archiveLine(mainIdx, tickMain);
-    const recurse = (subs: any[]) => {
+    const recurse = (subs: any[], underArchived: boolean) => {
       for (const sub of subs) {
-        archiveLine(sub.line - 1, false);
-        if (sub.subs?.length) recurse(sub.subs);
+        const idx = sub.line - 1;
+        const archived = underArchived ||
+          (idx >= 0 && idx < lines.length && parseTaskLine(lines[idx]).tags.some(isArchivedTag));
+        archiveLine(idx, false, archived);
+        if (sub.subs?.length) recurse(sub.subs, archived);
       }
     };
-    recurse(subLines);
+    recurse(subLines, false);
 
     if (_isTopLevel && !hasRecurrentInBlock && tickMain && hasUnchecked(subLines)) {
       // Open descendants (e.g. ">"/"^" dependents) must stay open and keep
@@ -2505,6 +2567,9 @@ async function promoteSubToChild(
       }
       if (normParent === config.normRecurrent) {
         applyRecurrentTrigger(parsed, config.normRecurrent, triggerAnnotation);
+        // Entering Recurrent starts the next occurrence fresh, like every
+        // other route there: the new card and its subtasks are unchecked.
+        if (parsed.checked === true) parsed.checked = false;
       }
       if (parentCard && !parsed.date) {
         const dm = parentCard.item.text.match(/@\d{4}-\d{2}-\d{2}/);
@@ -2512,6 +2577,9 @@ async function promoteSubToChild(
       }
       parsed.orderDigits = newCalc.digits;
       lines[subLineNum - 1] = serializeTaskLine(parsed);
+      if (normParent === config.normRecurrent) {
+        resetSubtreeForRecurrence(lines, entryAtLine(lines, filePath, config, subLineNum)?.item.subs ?? [], config);
+      }
       await writeFileLines(app, tFile, lines);
       if (expandOnPromote) pendingForceExpand.add(forceExpandKey(filePath, subLineNum));
       new Notice(`Tagged subtask with ${parentTag.replace(/^#/, "").toUpperCase()}.`);
@@ -5922,7 +5990,12 @@ async function tagUntaggedRecurrentCards(app: App, paths: string[], config: Kanb
       if (tags.some((t: string) => config.normKanban.includes(normalizeTag(t)))) continue;
       const parsed = parseTaskLine(lines[i]);
       parsed.tags.push(config.recurrentColumn);
+      // Entering Recurrent starts the next occurrence fresh, like every other
+      // route there: the card and its subtasks are unchecked (otherwise a
+      // checked line would be swept on into Done by moveCheckedCardsToDone).
+      if (parsed.checked === true) parsed.checked = false;
       lines[i] = serializeTaskLine(parsed);
+      resetSubtreeForRecurrence(lines, entryAtLine(lines, filePath, config, i + 1)?.item.subs ?? [], config);
       // No-trigger cards would fire every day; skip today so they don't move immediately on creation.
       if (!hasValidTriggers(lines[i], config.normRecurrent)) {
         const n = new Date();
@@ -7374,9 +7447,17 @@ export function attachListeners(
     const lineNum = parseInt(card.dataset.line!, 10);
     const { tFile, lines } = await readFileLines(app, filePath);
     if (lineNum < 1 || lineNum > lines.length) return;
+    // Taken before the tag strip below: once demoted, the card falls back
+    // inside its nearest card-bearing ancestor. If that's a recurring card in
+    // Recurrent, it has returned to Recurrent and is reset for the next
+    // occurrence along with its subtree (see returnsUnderRecurringCard).
+    const entry = entryAtLine(lines, filePath, config, lineNum);
+    const returnsToRecurrent = returnsUnderRecurringCard(lines[lineNum - 1], entry?.parentRef ?? null, config);
     const parsed = parseTaskLine(lines[lineNum - 1]);
     parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+    if (returnsToRecurrent) resetSubLineForRecurrence(parsed, lines[lineNum - 1], config);
     lines[lineNum - 1] = serializeTaskLine(parsed);
+    if (returnsToRecurrent) resetSubtreeForRecurrence(lines, entry?.item.subs ?? [], config);
     if (config.normRecurrent && hasRecurrentAnnotation(lines[lineNum - 1], config.normRecurrent)) {
       // Unpromoted recurrent subtasks would otherwise re-trigger immediately
       // if their trigger still matches today; skip today to prevent that.
