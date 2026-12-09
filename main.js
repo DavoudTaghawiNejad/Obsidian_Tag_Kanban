@@ -147,6 +147,7 @@ function buildConfig(settings) {
     colorChartOpened: chartHex(settings.hueChartOpened, "var(--color-blue)"),
     colorChartDone: chartHex(settings.hueChartDone, "var(--color-green)"),
     colorChartDeleted: chartHex(settings.hueChartDeleted, "var(--color-red)"),
+    colorChartOpenTotal: chartHex(settings.hueChartOpenTotal, "var(--color-purple)"),
     colorChartZeroAxis: chartHex(settings.hueChartZeroAxis, "var(--color-orange)"),
     fontSizeColumnTitle: (import_obsidian.Platform.isMobile ? settings.fontSizeColumnTitleMobile : settings.fontSizeColumnTitle) || "",
     fontSizeCardTitle: (import_obsidian.Platform.isMobile ? settings.fontSizeCardTitleMobile : settings.fontSizeCardTitle) || "",
@@ -6580,6 +6581,7 @@ var KanbanView = class extends import_obsidian2.ItemView {
 var import_obsidian3 = require("obsidian");
 var VIEW_TYPE_KANBAN_STATS = "kanban-statistics-view";
 var WEEKDAYS_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var MONTHS_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 function startOfToday() {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
@@ -6609,42 +6611,69 @@ function dayLabel(d, today) {
     return "Yesterday";
   return WEEKDAYS_ABBR[d.getDay()];
 }
-function isLongRangeMode(mode) {
-  return mode === "last12weeks" || mode === "thisYear" || mode === "last12months";
+function saturdayOnOrBefore(d) {
+  return addDays(d, -((d.getDay() + 1) % 7));
+}
+function formatDateRange(start, endInclusive, today) {
+  const thisYear = today.getFullYear();
+  const md = (d) => `${MONTHS_ABBR[d.getMonth()]} ${d.getDate()}`;
+  const withYear = (d) => d.getFullYear() === thisYear ? md(d) : `${md(d)}, ${d.getFullYear()}`;
+  if (start.getTime() === endInclusive.getTime())
+    return withYear(start);
+  if (start.getFullYear() !== endInclusive.getFullYear())
+    return `${withYear(start)} \u2013 ${withYear(endInclusive)}`;
+  const endText = start.getMonth() === endInclusive.getMonth() ? String(endInclusive.getDate()) : md(endInclusive);
+  const yearSuffix = start.getFullYear() === thisYear ? "" : `, ${start.getFullYear()}`;
+  return `${md(start)} \u2013 ${endText}${yearSuffix}`;
 }
 function buildWeeklyBuckets(rangeStart, today) {
-  const daysSinceSat = (rangeStart.getDay() + 1) % 7;
   const cap = addDays(today, 1);
   const buckets = [];
-  for (let start = addDays(rangeStart, -daysSinceSat); start.getTime() <= today.getTime(); start = addDays(start, 7)) {
-    const naturalEnd = addDays(start, 7);
+  for (let weekStart = saturdayOnOrBefore(rangeStart); weekStart.getTime() <= today.getTime(); weekStart = addDays(weekStart, 7)) {
+    const start = weekStart.getTime() < rangeStart.getTime() ? rangeStart : weekStart;
+    const naturalEnd = addDays(weekStart, 7);
     const endExclusive = naturalEnd.getTime() < cap.getTime() ? naturalEnd : cap;
-    buckets.push({ start, endExclusive, label: `${start.getMonth() + 1}/${start.getDate()}` });
+    const last = addDays(endExclusive, -1);
+    let anchor = addDays(weekStart, 3);
+    if (anchor.getTime() < start.getTime())
+      anchor = start;
+    else if (anchor.getTime() > last.getTime())
+      anchor = last;
+    buckets.push({
+      start,
+      endExclusive,
+      label: formatDateRange(start, last, today),
+      axisLabel: MONTHS_ABBR[anchor.getMonth()]
+    });
   }
   return buckets;
 }
-function buildBuckets(mode) {
+function buildRangeLayout(mode) {
   const today = startOfToday();
-  if (isLongRangeMode(mode)) {
+  if (mode === "last12weeks" || mode === "thisYear" || mode === "last12months") {
     let rangeStart2;
     if (mode === "last12weeks") {
-      const daysSinceSat = (today.getDay() + 1) % 7;
-      rangeStart2 = addDays(today, -daysSinceSat - 7 * 11);
+      rangeStart2 = addDays(saturdayOnOrBefore(today), -7 * 11);
     } else if (mode === "thisYear") {
       rangeStart2 = new Date(today.getFullYear(), 0, 1);
     } else {
       rangeStart2 = new Date(today.getFullYear(), today.getMonth() - 12, today.getDate());
     }
-    return buildWeeklyBuckets(rangeStart2, today);
+    return { buckets: buildWeeklyBuckets(rangeStart2, today), daily: false, monthAxis: true };
   }
   const buckets = [];
   const rangeStart = mode === "last7" ? getLast7DaysStart() : mode === "sinceSaturday" ? getSinceSaturdayStart() : addDays(today, -29);
-  const useWeekdayLabel = mode === "last7" || mode === "sinceSaturday";
+  const dayAxis = mode === "last7" || mode === "sinceSaturday";
   for (let start = rangeStart; start.getTime() <= today.getTime(); start = addDays(start, 1)) {
-    const label = useWeekdayLabel ? dayLabel(start, today) : `${start.getMonth() + 1}/${start.getDate()}`;
-    buckets.push({ start, endExclusive: addDays(start, 1), label });
+    const label = dayAxis ? dayLabel(start, today) : `${WEEKDAYS_ABBR[start.getDay()]}, ${MONTHS_ABBR[start.getMonth()]} ${start.getDate()}`;
+    buckets.push({
+      start,
+      endExclusive: addDays(start, 1),
+      label,
+      axisLabel: dayAxis ? label : MONTHS_ABBR[start.getMonth()]
+    });
   }
-  return buckets;
+  return { buckets, daily: true, monthAxis: !dayAxis };
 }
 function countInBucket(dates, bucket) {
   return dates.filter((d) => d && d.getTime() >= bucket.start.getTime() && d.getTime() < bucket.endExclusive.getTime()).length;
@@ -6734,6 +6763,7 @@ function collectOpenAndEvents(items, config, vaultName) {
     if (!selfExcluded) {
       const norms = (node.tags ?? []).map(normalizeTag);
       events.push({
+        key: `${filePath}::${node.line}`,
         createdDate: extractCreatedDate(node.text),
         doneDate: extractDoneDate(node.text),
         title,
@@ -6871,6 +6901,8 @@ async function collectDeletedEvents(app, paths) {
         if (!isNaN(d.getTime())) {
           results.push({
             date: d,
+            createdDate: extractCreatedDate(line),
+            doneDate: extractDoneDate(line),
             title: cleanTaskText(line),
             isOwnCard: indent === 0,
             checked: isCheckedItemText(line),
@@ -6887,6 +6919,28 @@ async function collectDeletedEvents(app, paths) {
     }
   }
   return results;
+}
+function buildOpenTotals(buckets, events, deletedEvents, openCards) {
+  const openKeys = new Set(openCards.map((c) => `${c.filePath}::${c.line}`));
+  const spans = [];
+  for (const e of events) {
+    if (!e.isOwnCard || e.excludedFromNew || !e.createdDate)
+      continue;
+    if (openKeys.has(e.key))
+      spans.push({ created: e.createdDate.getTime(), closed: Infinity });
+    else if (e.doneDate)
+      spans.push({ created: e.createdDate.getTime(), closed: e.doneDate.getTime() });
+  }
+  for (const e of deletedEvents) {
+    if (!e.isOwnCard || !e.createdDate)
+      continue;
+    const closed = e.doneDate ? Math.min(e.doneDate.getTime(), e.date.getTime()) : e.date.getTime();
+    spans.push({ created: e.createdDate.getTime(), closed });
+  }
+  return buckets.map((b) => {
+    const end = b.endExclusive.getTime();
+    return spans.filter((sp) => sp.created < end && sp.closed >= end).length;
+  });
 }
 function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
   const inRange = (d) => d.getTime() >= rangeStart.getTime() && d.getTime() <= rangeEnd.getTime();
@@ -7004,14 +7058,19 @@ function appendTooltipSeriesRow(tooltip, s, i) {
     }
   }
 }
-function renderLineChart(parent, doc, buckets, series, yMaxOverride, zeroLineColor) {
-  const VB_W = 760;
-  const VB_H = 200;
-  const PAD = { top: 12, right: 14, bottom: 24, left: 34 };
-  const plotW = VB_W - PAD.left - PAD.right;
-  const plotH = VB_H - PAD.top - PAD.bottom;
+var CHART_VB_W = 760;
+var CHART_VB_H = 200;
+var CHART_PAD = { top: 12, right: 14, bottom: 24, left: 34 };
+function drawChartFrame(parent, doc, layout, series, yMaxOverride) {
+  const { buckets } = layout;
+  const plotW = CHART_VB_W - CHART_PAD.left - CHART_PAD.right;
+  const plotH = CHART_VB_H - CHART_PAD.top - CHART_PAD.bottom;
+  const plotTop = CHART_PAD.top;
+  const plotBottom = CHART_VB_H - CHART_PAD.bottom;
   const n = buckets.length;
-  const xAt = (i) => n > 1 ? PAD.left + plotW * i / (n - 1) : PAD.left + plotW / 2;
+  const slotW = n > 0 ? plotW / n : plotW;
+  const slotX = (i) => CHART_PAD.left + i * slotW;
+  const slotCenter = (i) => slotX(i) + slotW / 2;
   let yMin = 0;
   let yMax = yMaxOverride ?? 0;
   for (const s of series)
@@ -7024,7 +7083,7 @@ function renderLineChart(parent, doc, buckets, series, yMaxOverride, zeroLineCol
   if (yMin === yMax)
     yMax = yMin + 1;
   const yRange = yMax - yMin;
-  const yAt = (v) => PAD.top + plotH - (v - yMin) / yRange * plotH;
+  const yAt = (v) => plotTop + plotH - (v - yMin) / yRange * plotH;
   const wrap = parent.createDiv();
   wrap.style.cssText = "position:relative;";
   const legend = wrap.createDiv();
@@ -7037,176 +7096,139 @@ function renderLineChart(parent, doc, buckets, series, yMaxOverride, zeroLineCol
     row.createSpan({ text: s.name, attr: { style: "color:var(--kb-text);opacity:.85;" } });
   }
   const svg = svgEl(doc, "svg", {
-    viewBox: `0 0 ${VB_W} ${VB_H}`,
+    viewBox: `0 0 ${CHART_VB_W} ${CHART_VB_H}`,
     width: "100%",
-    height: VB_H,
+    height: CHART_VB_H,
     preserveAspectRatio: "none"
   });
   svg.style.display = "block";
   wrap.appendChild(svg);
+  if (layout.daily)
+    drawWeekendBands(doc, svg, buckets, slotX, slotW, plotTop, plotBottom);
+  const groups = [];
+  buckets.forEach((b, i) => {
+    const last = groups[groups.length - 1];
+    if (last && last.text === b.axisLabel)
+      last.to = i;
+    else
+      groups.push({ from: i, to: i, text: b.axisLabel });
+  });
+  if (layout.monthAxis) {
+    for (const g of groups.slice(1)) {
+      const x = slotX(g.from);
+      const sep = svgEl(doc, "line", { x1: x, x2: x, y1: plotTop, y2: plotBottom + 4, "stroke-width": "1" });
+      sep.style.setProperty("stroke", "var(--text-faint)");
+      sep.style.opacity = "0.7";
+      svg.appendChild(sep);
+    }
+  }
   const ticks = 3;
   for (let t = 0; t <= ticks; t++) {
     const v = yMin + yRange * t / ticks;
     const y = yAt(v);
-    const line = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: y, y2: y, "stroke-width": "1" });
+    const line = svgEl(doc, "line", { x1: CHART_PAD.left, x2: CHART_VB_W - CHART_PAD.right, y1: y, y2: y, "stroke-width": "1" });
     line.style.setProperty("stroke", "var(--background-modifier-border)");
     svg.appendChild(line);
-    const label = svgEl(doc, "text", { x: PAD.left - 6, y: y + 3, "text-anchor": "end", "font-size": "9" });
+    const label = svgEl(doc, "text", { x: CHART_PAD.left - 6, y: y + 3, "text-anchor": "end", "font-size": "9" });
     label.style.setProperty("fill", "var(--kb-text)");
     label.style.opacity = "0.6";
     label.textContent = String(Math.round(v));
     svg.appendChild(label);
   }
-  if (yMin < 0 && yMax > 0) {
-    const zeroLine = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: yAt(0), y2: yAt(0), "stroke-width": "1.5" });
-    zeroLine.style.setProperty("stroke", zeroLineColor ?? "var(--kb-text)");
-    zeroLine.style.opacity = zeroLineColor ? "0.7" : "0.45";
-    svg.appendChild(zeroLine);
-  }
-  const stride = Math.max(1, Math.ceil(n / 6));
-  const labelIndices = /* @__PURE__ */ new Set();
-  for (let i = 0; i < n; i += stride)
-    labelIndices.add(i);
-  labelIndices.add(n - 1);
-  for (const i of labelIndices) {
-    const label = svgEl(doc, "text", { x: xAt(i), y: VB_H - 4, "text-anchor": "middle", "font-size": "9" });
+  const MONTH_LABEL_HALF_W = 10;
+  for (const g of groups) {
+    let x = (slotX(g.from) + slotX(g.to) + slotW) / 2;
+    if (layout.monthAxis) {
+      x = Math.min(Math.max(x, CHART_PAD.left + MONTH_LABEL_HALF_W), CHART_VB_W - CHART_PAD.right - MONTH_LABEL_HALF_W);
+    }
+    const label = svgEl(doc, "text", { x, y: CHART_VB_H - 4, "text-anchor": "middle", "font-size": "9" });
     label.style.setProperty("fill", "var(--kb-text)");
     label.style.opacity = "0.6";
-    label.textContent = buckets[i].label;
+    label.textContent = g.text;
     svg.appendChild(label);
   }
-  for (const s of series) {
-    const d = s.values.map((v, i) => `${i === 0 ? "M" : "L"} ${xAt(i)},${yAt(v)}`).join(" ");
-    const path = svgEl(doc, "path", { d, fill: "none", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" });
-    path.style.setProperty("stroke", s.color);
-    svg.appendChild(path);
-    s.values.forEach((v, i) => {
-      const c = svgEl(doc, "circle", { cx: xAt(i), cy: yAt(v), r: "4", "stroke-width": "2" });
-      c.style.setProperty("fill", s.color);
-      c.style.setProperty("stroke", "var(--background-primary)");
-      svg.appendChild(c);
-    });
-  }
-  const crosshair = svgEl(doc, "line", { x1: 0, x2: 0, y1: PAD.top, y2: VB_H - PAD.bottom, "stroke-width": "1" });
+  const tooltip = wrap.createDiv();
+  tooltip.style.cssText = "position:absolute;pointer-events:none;max-width:650px;background:var(--background-primary);border:1px solid var(--background-modifier-border);border-radius:6px;padding:6px 9px;font-size:.8em;color:var(--kb-text);box-shadow:0 2px 6px rgba(0,0,0,.15);display:none;white-space:normal;z-index:5;";
+  return { wrap, svg, tooltip, n, slotW, slotX, slotCenter, yAt, plotTop, plotBottom };
+}
+function showChartTooltip(frame, buckets, series, i) {
+  const { tooltip, svg } = frame;
+  const rect = svg.getBoundingClientRect();
+  const xPix = frame.slotCenter(i) / CHART_VB_W * rect.width;
+  tooltip.empty();
+  tooltip.createDiv({ text: buckets[i].label, attr: { style: "font-weight:600;margin-bottom:3px;" } });
+  for (const s of series)
+    appendTooltipSeriesRow(tooltip, s, i);
+  tooltip.style.display = "";
+  const tw = tooltip.offsetWidth;
+  let left = xPix + 10;
+  if (left + tw > rect.width)
+    left = xPix - tw - 10;
+  tooltip.style.left = `${Math.max(0, left)}px`;
+  tooltip.style.top = "4px";
+}
+function renderLineChart(parent, doc, layout, series, yMaxOverride) {
+  const frame = drawChartFrame(parent, doc, layout, series, yMaxOverride);
+  const { svg, n, slotX, slotW, slotCenter, yAt, plotTop, plotBottom } = frame;
+  const showMarkers = n <= 31;
+  const crosshair = svgEl(doc, "line", { x1: 0, x2: 0, y1: plotTop, y2: plotBottom, "stroke-width": "1" });
   crosshair.style.setProperty("stroke", "var(--kb-text)");
   crosshair.style.opacity = "0.35";
   crosshair.style.display = "none";
   svg.appendChild(crosshair);
-  const hit = svgEl(doc, "rect", { x: PAD.left, y: 0, width: plotW, height: VB_H, fill: "transparent" });
-  svg.appendChild(hit);
-  const tooltip = wrap.createDiv();
-  tooltip.style.cssText = "position:absolute;pointer-events:none;background:var(--background-primary);border:1px solid var(--background-modifier-border);border-radius:6px;padding:6px 9px;font-size:.8em;color:var(--kb-text);box-shadow:0 2px 6px rgba(0,0,0,.15);display:none;white-space:nowrap;z-index:5;";
-  const move = (clientX) => {
-    const rect = svg.getBoundingClientRect();
-    if (!rect.width)
-      return;
-    const relX = (clientX - rect.left) / rect.width * VB_W;
-    const stepX = n > 1 ? plotW / (n - 1) : plotW;
-    let idx = Math.round((relX - PAD.left) / stepX);
-    idx = Math.max(0, Math.min(n - 1, idx));
-    const xPix = xAt(idx) / VB_W * rect.width;
-    crosshair.setAttribute("x1", String(xAt(idx)));
-    crosshair.setAttribute("x2", String(xAt(idx)));
-    crosshair.style.display = "";
-    tooltip.empty();
-    tooltip.createDiv({ text: buckets[idx].label, attr: { style: "font-weight:600;margin-bottom:3px;" } });
-    for (const s of series) {
-      const row = tooltip.createDiv();
-      row.style.cssText = "display:flex;align-items:center;gap:6px;";
-      const key = row.createSpan();
-      key.style.cssText = `width:10px;height:2px;background:${s.color};display:inline-block;flex:none;`;
-      row.createSpan({ text: String(s.values[idx]), attr: { style: "font-weight:600;" } });
-      row.createSpan({ text: s.name, attr: { style: "opacity:.75;" } });
-    }
-    tooltip.style.display = "";
-    const tw = tooltip.offsetWidth;
-    let left = xPix + 10;
-    if (left + tw > rect.width)
-      left = xPix - tw - 10;
-    tooltip.style.left = `${Math.max(0, left)}px`;
-    tooltip.style.top = "4px";
-  };
-  hit.addEventListener("pointermove", (e) => move(e.clientX));
-  hit.addEventListener("pointerleave", () => {
-    crosshair.style.display = "none";
-    tooltip.style.display = "none";
-  });
-}
-function renderBarChart(parent, doc, buckets, series, yMaxOverride, zeroLineColor) {
-  const VB_W = 760;
-  const VB_H = 200;
-  const PAD = { top: 12, right: 14, bottom: 24, left: 34 };
-  const plotW = VB_W - PAD.left - PAD.right;
-  const plotH = VB_H - PAD.top - PAD.bottom;
-  const n = buckets.length;
-  const slotW = n > 0 ? plotW / n : plotW;
-  const slotX = (i) => PAD.left + i * slotW;
-  let yMin = 0;
-  let yMax = yMaxOverride ?? 0;
-  for (const s of series)
-    for (const v of s.values) {
-      if (v < yMin)
-        yMin = v;
-      if (yMaxOverride === void 0 && v > yMax)
-        yMax = v;
-    }
-  if (yMin === yMax)
-    yMax = yMin + 1;
-  const yRange = yMax - yMin;
-  const yAt = (v) => PAD.top + plotH - (v - yMin) / yRange * plotH;
-  const zeroY = yAt(0);
-  const wrap = parent.createDiv();
-  wrap.style.cssText = "position:relative;";
-  const legend = wrap.createDiv();
-  legend.style.cssText = `display:flex;gap:16px;flex-wrap:wrap;margin-bottom:6px;font-size:.82em;${series.length > 1 ? "" : "visibility:hidden;"}`;
+  const hoverMarkers = [];
   for (const s of series) {
-    const row = legend.createDiv();
-    row.style.cssText = "display:flex;align-items:center;gap:6px;";
-    const dot = row.createSpan();
-    dot.style.cssText = `width:9px;height:9px;border-radius:50%;background:${s.color};display:inline-block;flex:none;`;
-    row.createSpan({ text: s.name, attr: { style: "color:var(--kb-text);opacity:.85;" } });
+    const d = s.values.map((v, i) => `${i === 0 ? "M" : "L"} ${slotCenter(i)},${yAt(v)}`).join(" ");
+    const path = svgEl(doc, "path", { d, fill: "none", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" });
+    path.style.setProperty("stroke", s.color);
+    svg.appendChild(path);
+    const marker = (cx, cy) => {
+      const c = svgEl(doc, "circle", { cx, cy, r: "4", "stroke-width": "2" });
+      c.style.setProperty("fill", s.color);
+      c.style.setProperty("stroke", "var(--background-primary)");
+      svg.appendChild(c);
+      return c;
+    };
+    if (showMarkers)
+      s.values.forEach((v, i) => marker(slotCenter(i), yAt(v)));
+    const hover = marker(0, 0);
+    hover.style.display = "none";
+    hoverMarkers.push(hover);
   }
-  const svg = svgEl(doc, "svg", {
-    viewBox: `0 0 ${VB_W} ${VB_H}`,
-    width: "100%",
-    height: VB_H,
-    preserveAspectRatio: "none"
-  });
-  svg.style.display = "block";
-  wrap.appendChild(svg);
-  drawWeekendBands(doc, svg, buckets, slotX, slotW, PAD.top, VB_H - PAD.bottom);
-  const ticks = 3;
-  for (let t = 0; t <= ticks; t++) {
-    const v = yMin + yRange * t / ticks;
-    const y = yAt(v);
-    const line = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: y, y2: y, "stroke-width": "1" });
-    line.style.setProperty("stroke", "var(--background-modifier-border)");
-    svg.appendChild(line);
-    const label = svgEl(doc, "text", { x: PAD.left - 6, y: y + 3, "text-anchor": "end", "font-size": "9" });
-    label.style.setProperty("fill", "var(--kb-text)");
-    label.style.opacity = "0.6";
-    label.textContent = String(Math.round(v));
-    svg.appendChild(label);
+  for (let i = 0; i < n; i++) {
+    const hit = svgEl(doc, "rect", { x: slotX(i), y: 0, width: slotW, height: CHART_VB_H, fill: "transparent" });
+    svg.appendChild(hit);
+    hit.addEventListener("pointerenter", () => {
+      const x = slotCenter(i);
+      crosshair.setAttribute("x1", String(x));
+      crosshair.setAttribute("x2", String(x));
+      crosshair.style.display = "";
+      series.forEach((s, si) => {
+        hoverMarkers[si].setAttribute("cx", String(x));
+        hoverMarkers[si].setAttribute("cy", String(yAt(s.values[i])));
+        hoverMarkers[si].style.display = "";
+      });
+      showChartTooltip(frame, layout.buckets, series, i);
+    });
+    hit.addEventListener("pointerleave", () => {
+      crosshair.style.display = "none";
+      for (const m of hoverMarkers)
+        m.style.display = "none";
+      frame.tooltip.style.display = "none";
+    });
   }
-  const stride = n <= 16 ? 1 : Math.max(1, Math.ceil(n / 8));
-  const labelIndices = /* @__PURE__ */ new Set();
-  for (let i = 0; i < n; i += stride)
-    labelIndices.add(i);
-  labelIndices.add(n - 1);
-  for (const i of labelIndices) {
-    const label = svgEl(doc, "text", { x: slotX(i) + slotW / 2, y: VB_H - 4, "text-anchor": "middle", "font-size": "9" });
-    label.style.setProperty("fill", "var(--kb-text)");
-    label.style.opacity = "0.6";
-    label.textContent = buckets[i].label;
-    svg.appendChild(label);
-  }
+}
+function renderBarChart(parent, doc, layout, series, yMaxOverride, zeroLineColor) {
+  const frame = drawChartFrame(parent, doc, layout, series, yMaxOverride);
+  const { svg, n, slotX, slotW, yAt } = frame;
+  const zeroY = yAt(0);
   const GAP = 2;
   const inset = slotW * 0.12;
   const rawGroupW = Math.max(1, slotW - inset * 2);
   const rawBarW = (rawGroupW - GAP * (series.length - 1)) / series.length;
   const barW = Math.max(2, Math.min(32, rawBarW));
   const groupW = barW * series.length + GAP * (series.length - 1);
-  const slotBarEls = buckets.map(() => []);
+  const slotBarEls = layout.buckets.map(() => []);
   for (let i = 0; i < n; i++) {
     const groupX = slotX(i) + (slotW - groupW) / 2;
     series.forEach((s, si) => {
@@ -7221,36 +7243,22 @@ function renderBarChart(parent, doc, buckets, series, yMaxOverride, zeroLineColo
       slotBarEls[i].push(bar);
     });
   }
-  const zeroLine = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: zeroY, y2: zeroY, "stroke-width": "1.5" });
+  const zeroLine = svgEl(doc, "line", { x1: CHART_PAD.left, x2: CHART_VB_W - CHART_PAD.right, y1: zeroY, y2: zeroY, "stroke-width": "1.5" });
   zeroLine.style.setProperty("stroke", zeroLineColor ?? "var(--kb-text)");
   zeroLine.style.opacity = zeroLineColor ? "0.7" : "0.45";
   svg.appendChild(zeroLine);
-  const tooltip = wrap.createDiv();
-  tooltip.style.cssText = "position:absolute;pointer-events:none;max-width:650px;background:var(--background-primary);border:1px solid var(--background-modifier-border);border-radius:6px;padding:6px 9px;font-size:.8em;color:var(--kb-text);box-shadow:0 2px 6px rgba(0,0,0,.15);display:none;white-space:normal;z-index:5;";
   for (let i = 0; i < n; i++) {
-    const hit = svgEl(doc, "rect", { x: slotX(i), y: 0, width: slotW, height: VB_H, fill: "transparent" });
+    const hit = svgEl(doc, "rect", { x: slotX(i), y: 0, width: slotW, height: CHART_VB_H, fill: "transparent" });
     svg.appendChild(hit);
     hit.addEventListener("pointerenter", () => {
       for (const bar of slotBarEls[i])
         bar.style.opacity = "0.75";
-      const rect = svg.getBoundingClientRect();
-      const xPix = (slotX(i) + slotW / 2) / VB_W * rect.width;
-      tooltip.empty();
-      tooltip.createDiv({ text: buckets[i].label, attr: { style: "font-weight:600;margin-bottom:3px;" } });
-      for (const s of series)
-        appendTooltipSeriesRow(tooltip, s, i);
-      tooltip.style.display = "";
-      const tw = tooltip.offsetWidth;
-      let left = xPix + 10;
-      if (left + tw > rect.width)
-        left = xPix - tw - 10;
-      tooltip.style.left = `${Math.max(0, left)}px`;
-      tooltip.style.top = "4px";
+      showChartTooltip(frame, layout.buckets, series, i);
     });
     hit.addEventListener("pointerleave", () => {
       for (const bar of slotBarEls[i])
         bar.style.opacity = "1";
-      tooltip.style.display = "none";
+      frame.tooltip.style.display = "none";
     });
   }
 }
@@ -7415,7 +7423,8 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       );
       tile("Done this week", String(doneThisWeek), "Cards or subtasks whose \u2705 done-date stamp falls in the last 7 days (today and the 6 days before it).");
       tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today \u2212 creation date) across open cards (same definition as the Open tasks tile) with a recorded creation date. Cards with no recorded date aren't counted.");
-      const buckets = buildBuckets(this.rangeMode);
+      const layout = buildRangeLayout(this.rangeMode);
+      const { buckets } = layout;
       const createdDates = events.filter((e) => !e.excludedFromNew && e.isOwnCard).map((e) => e.createdDate);
       const doneDates = events.map((e) => e.doneDate);
       const deletedDates = deletedEvents.map((e) => e.date);
@@ -7436,27 +7445,46 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       const deletedTitles = deletedBucketEntries.map((entries) => formatHoverList(entries));
       const deletedListedCounts = deletedBucketEntries.map((entries) => entries.length);
       const netChange = buckets.map((_, i) => openedCounts[i] - doneCounts[i] - deletedCounts[i]);
-      const isLongRange = isLongRangeMode(this.rangeMode);
-      const renderChart = isLongRange ? renderLineChart : renderBarChart;
-      const renderDoneDeletedChart = isLongRange ? renderLineChart : renderBarChart;
+      const openTotals = buildOpenTotals(buckets, events, deletedEvents, openCards);
       const sharedMax = Math.max(0, ...openedCounts, ...doneCounts, ...deletedCounts);
-      const chartRow = container.createDiv();
-      chartRow.style.cssText = "display:flex;gap:20px;flex-wrap:wrap;margin-bottom:28px;";
-      const chart1Wrap = chartRow.createDiv();
-      chart1Wrap.style.cssText = "flex:1;min-width:320px;";
-      chart1Wrap.createEl("h3", { text: "Newly opened", attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
-      renderChart(chart1Wrap, doc, buckets, [{ name: "Newly opened", color: config.colorChartOpened, values: openedCounts, labels: openedTitles, labelCounts: openedListedCounts }], sharedMax);
-      const chart2Wrap = chartRow.createDiv();
-      chart2Wrap.style.cssText = "flex:1;min-width:320px;";
-      chart2Wrap.createEl("h3", { text: "Done / Deleted", attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
-      renderDoneDeletedChart(chart2Wrap, doc, buckets, [
+      const chartTitle = (wrap, text, explain) => {
+        const h = wrap.createEl("h3", { text, attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
+        if (explain) {
+          h.title = explain;
+          h.style.cursor = "help";
+        }
+      };
+      const chartRow = () => {
+        const row = container.createDiv();
+        row.style.cssText = "display:flex;gap:20px;flex-wrap:wrap;margin-bottom:28px;";
+        return row;
+      };
+      const chartCell = (row) => {
+        const cell = row.createDiv();
+        cell.style.cssText = "flex:1;min-width:320px;";
+        return cell;
+      };
+      const flowRow = chartRow();
+      const chart1Wrap = chartCell(flowRow);
+      chartTitle(chart1Wrap, "Newly opened");
+      renderBarChart(chart1Wrap, doc, layout, [{ name: "Newly opened", color: config.colorChartOpened, values: openedCounts, labels: openedTitles, labelCounts: openedListedCounts }], sharedMax);
+      const chart2Wrap = chartCell(flowRow);
+      chartTitle(chart2Wrap, "Done / Deleted");
+      renderBarChart(chart2Wrap, doc, layout, [
         { name: "Done", color: config.colorChartDone, values: doneCounts, labels: doneTitles, labelCounts: doneListedCounts },
         { name: "Deleted", color: config.colorChartDeleted, values: deletedCounts, labels: deletedTitles, labelCounts: deletedListedCounts }
       ], sharedMax);
-      const chart3Wrap = container.createDiv();
-      chart3Wrap.style.cssText = "margin-bottom:28px;";
-      chart3Wrap.createEl("h3", { text: "Net change", attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
-      renderChart(chart3Wrap, doc, buckets, [{ name: "Net change", color: "var(--kb-accent)", values: netChange }], void 0, config.colorChartZeroAxis);
+      const levelRow = chartRow();
+      const chart3Wrap = chartCell(levelRow);
+      chartTitle(chart3Wrap, "Net change");
+      renderBarChart(chart3Wrap, doc, layout, [{ name: "Net change", color: "var(--kb-accent)", values: netChange }], void 0, config.colorChartZeroAxis);
+      const chart4Wrap = chartCell(levelRow);
+      chartTitle(
+        chart4Wrap,
+        "Total open tasks",
+        "Open cards (same definition as the Open tasks tile) at the end of each day or week, reconstructed from each card's creation, \u2705 done and deleted dates. Cards currently in Later, Recurrent or a Maybe Someday column are left out of every point, since column moves aren't recorded. Net change also counts subtasks, so a step in this line can differ from that bucket's net change."
+      );
+      renderLineChart(chart4Wrap, doc, layout, [{ name: "Open tasks", color: config.colorChartOpenTotal, values: openTotals }]);
       const tabBar = container.createDiv();
       tabBar.style.cssText = "display:flex;gap:4px;border:1px solid var(--background-modifier-border);border-radius:6px;padding:2px;margin-bottom:12px;width:fit-content;";
       const tabs = [
@@ -7722,6 +7750,7 @@ var DEFAULT_COLORS = {
   hueChartOpened: null,
   hueChartDone: null,
   hueChartDeleted: null,
+  hueChartOpenTotal: null,
   hueChartZeroAxis: null,
   hueColumnTitle: 225,
   textContrastThreshold: 45,
@@ -8558,7 +8587,7 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
       plainSlider(
         containerEl,
         "Chart saturation",
-        "Shared saturation for the four chart colors below, independent of the general Saturation above.",
+        "Shared saturation for the five chart colors below, independent of the general Saturation above.",
         () => s.chartSaturation,
         (v) => {
           s.chartSaturation = v;
@@ -8568,7 +8597,7 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
       plainSlider(
         containerEl,
         "Chart lightness",
-        "Shared lightness for the four chart colors below, independent of the general Lightness above.",
+        "Shared lightness for the five chart colors below, independent of the general Lightness above.",
         () => s.chartLightness,
         (v) => {
           s.chartLightness = v;
@@ -8609,6 +8638,18 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
         },
         s.chartLightness,
         { nullable: true, nullSuffix: " (using the theme's red)" },
+        s.chartSaturation
+      );
+      hueSetting(
+        containerEl,
+        "Total open tasks",
+        "Line color for the Total open tasks chart.",
+        () => s.hueChartOpenTotal,
+        (v) => {
+          s.hueChartOpenTotal = v;
+        },
+        s.chartLightness,
+        { nullable: true, nullSuffix: " (using the theme's purple)" },
         s.chartSaturation
       );
       hueSetting(

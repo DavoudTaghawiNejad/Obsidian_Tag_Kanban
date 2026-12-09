@@ -25,11 +25,26 @@ type TrendRangeMode = "last7" | "sinceSaturday" | "last30" | "last12weeks" | "th
 type StatsTab = "open" | "done";
 
 const WEEKDAYS_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 interface Bucket {
+  // Tooltip header — the exact day or week date range this bucket covers.
   label: string;
+  // Text under the x-axis. Consecutive buckets sharing the same axisLabel
+  // form one axis group, labeled once, centered under the group's span — a
+  // single day for the two short ranges, a whole month for the rest.
+  axisLabel: string;
   start: Date;
   endExclusive: Date;
+}
+
+// Everything the charts need to lay out one range's x-axis. daily: one
+// bucket == one calendar day, so weekend bands are meaningful. monthAxis:
+// the axis groups are months, separated by a vertical grey line.
+interface RangeLayout {
+  buckets: Bucket[];
+  daily: boolean;
+  monthAxis: boolean;
 }
 
 // One level of a hover list item's ancestor chain — its title (for context)
@@ -42,6 +57,9 @@ interface HoverParent {
 }
 
 interface EventDates {
+  // filePath::line — matched against the open cards' own keys when
+  // reconstructing the Total open tasks history (see buildOpenTotals).
+  key: string;
   createdDate: Date | null;
   doneDate: Date | null;
   title: string;
@@ -173,60 +191,95 @@ function dayLabel(d: Date, today: Date): string {
   return WEEKDAYS_ABBR[d.getDay()];
 }
 
-// The three longer ranges are bucketed weekly and read as a line chart — a
-// trend across that many points is the point. The three short ranges are
-// bucketed daily and read as a bar chart instead — day-level counts are
-// small, discrete numbers a bar reads better than a line for.
-function isLongRangeMode(mode: TrendRangeMode): boolean {
-  return mode === "last12weeks" || mode === "thisYear" || mode === "last12months";
+// The Saturday that starts d's week (d itself when d is a Saturday) — the
+// same Saturday-anchored week getSinceSaturdayStart uses.
+function saturdayOnOrBefore(d: Date): Date {
+  return addDays(d, -((d.getDay() + 1) % 7)); // Sat=6 -> 0, Sun=0 -> 1, Mon=1 -> 2, ...
+}
+
+// A weekly bucket's tooltip header: "Dec 5 – 9", "Nov 28 – Dec 4". The year
+// is appended only where it isn't the current one (Last 12 months reaches
+// back into the previous year), so a date is never ambiguous.
+function formatDateRange(start: Date, endInclusive: Date, today: Date): string {
+  const thisYear = today.getFullYear();
+  const md = (d: Date) => `${MONTHS_ABBR[d.getMonth()]} ${d.getDate()}`;
+  const withYear = (d: Date) => (d.getFullYear() === thisYear ? md(d) : `${md(d)}, ${d.getFullYear()}`);
+  if (start.getTime() === endInclusive.getTime()) return withYear(start);
+  if (start.getFullYear() !== endInclusive.getFullYear()) return `${withYear(start)} – ${withYear(endInclusive)}`;
+  const endText = start.getMonth() === endInclusive.getMonth() ? String(endInclusive.getDate()) : md(endInclusive);
+  const yearSuffix = start.getFullYear() === thisYear ? "" : `, ${start.getFullYear()}`;
+  return `${md(start)} – ${endText}${yearSuffix}`;
 }
 
 // Saturday-anchored weekly buckets (matching getSinceSaturdayStart's own
 // definition of "week") from whichever week rangeStart falls in, through
-// today. The most recent bucket always ends "today" (inclusive,
-// in-progress), capped via min() rather than index-based special-casing so
-// any range length works the same way.
+// today. The first bucket is clipped to start at rangeStart itself, so e.g.
+// This year never counts the last days of the previous December. The most
+// recent bucket always ends "today" (inclusive, in-progress), capped via
+// min() rather than index-based special-casing so any range length works
+// the same way.
+//
+// A week straddling two months is grouped under the month holding its 4th
+// day — i.e. most of its seven days — clamped into the days the bucket
+// actually covers, so a clipped first week or a still-in-progress last week
+// is never filed under a month it contains no day of.
 function buildWeeklyBuckets(rangeStart: Date, today: Date): Bucket[] {
-  const daysSinceSat = (rangeStart.getDay() + 1) % 7; // Sat=6 -> 0, Sun=0 -> 1, ...
   const cap = addDays(today, 1);
   const buckets: Bucket[] = [];
-  for (let start = addDays(rangeStart, -daysSinceSat); start.getTime() <= today.getTime(); start = addDays(start, 7)) {
-    const naturalEnd = addDays(start, 7);
+  for (let weekStart = saturdayOnOrBefore(rangeStart); weekStart.getTime() <= today.getTime(); weekStart = addDays(weekStart, 7)) {
+    const start = weekStart.getTime() < rangeStart.getTime() ? rangeStart : weekStart;
+    const naturalEnd = addDays(weekStart, 7);
     const endExclusive = naturalEnd.getTime() < cap.getTime() ? naturalEnd : cap;
-    buckets.push({ start, endExclusive, label: `${start.getMonth() + 1}/${start.getDate()}` });
+    const last = addDays(endExclusive, -1);
+    let anchor = addDays(weekStart, 3);
+    if (anchor.getTime() < start.getTime()) anchor = start;
+    else if (anchor.getTime() > last.getTime()) anchor = last;
+    buckets.push({
+      start,
+      endExclusive,
+      label: formatDateRange(start, last, today),
+      axisLabel: MONTHS_ABBR[anchor.getMonth()],
+    });
   }
   return buckets;
 }
 
-// Daily buckets from a range start through today (rolling 7 days, since-
-// Saturday, or a fixed last 30) — the most recent bucket always ends "today"
-// (inclusive, in-progress), not at a fixed period boundary, so the chart
-// never lags behind what's actually true today.
-function buildBuckets(mode: TrendRangeMode): Bucket[] {
+// The two short ranges (Last 7 days / Since Saturday) and Last 30 days are
+// bucketed daily; the three longer ones weekly. Every range but the two
+// short ones labels its x-axis by month. The most recent bucket always ends
+// "today" (inclusive, in-progress), not at a fixed period boundary, so the
+// chart never lags behind what's actually true today.
+function buildRangeLayout(mode: TrendRangeMode): RangeLayout {
   const today = startOfToday();
 
-  if (isLongRangeMode(mode)) {
+  if (mode === "last12weeks" || mode === "thisYear" || mode === "last12months") {
     let rangeStart: Date;
     if (mode === "last12weeks") {
-      const daysSinceSat = (today.getDay() + 1) % 7; // Sat=6 -> 0, Sun=0 -> 1, ...
-      rangeStart = addDays(today, -daysSinceSat - 7 * 11);
+      rangeStart = addDays(saturdayOnOrBefore(today), -7 * 11);
     } else if (mode === "thisYear") {
       rangeStart = new Date(today.getFullYear(), 0, 1);
     } else {
       rangeStart = new Date(today.getFullYear(), today.getMonth() - 12, today.getDate());
     }
-    return buildWeeklyBuckets(rangeStart, today);
+    return { buckets: buildWeeklyBuckets(rangeStart, today), daily: false, monthAxis: true };
   }
 
   const buckets: Bucket[] = [];
   const rangeStart =
     mode === "last7" ? getLast7DaysStart() : mode === "sinceSaturday" ? getSinceSaturdayStart() : addDays(today, -29);
-  const useWeekdayLabel = mode === "last7" || mode === "sinceSaturday";
+  const dayAxis = mode === "last7" || mode === "sinceSaturday";
   for (let start = rangeStart; start.getTime() <= today.getTime(); start = addDays(start, 1)) {
-    const label = useWeekdayLabel ? dayLabel(start, today) : `${start.getMonth() + 1}/${start.getDate()}`;
-    buckets.push({ start, endExclusive: addDays(start, 1), label });
+    const label = dayAxis
+      ? dayLabel(start, today)
+      : `${WEEKDAYS_ABBR[start.getDay()]}, ${MONTHS_ABBR[start.getMonth()]} ${start.getDate()}`;
+    buckets.push({
+      start,
+      endExclusive: addDays(start, 1),
+      label,
+      axisLabel: dayAxis ? label : MONTHS_ABBR[start.getMonth()],
+    });
   }
-  return buckets;
+  return { buckets, daily: true, monthAxis: !dayAxis };
 }
 
 function countInBucket(dates: (Date | null)[], bucket: Bucket): number {
@@ -417,6 +470,7 @@ function collectOpenAndEvents(
     if (!selfExcluded) {
       const norms = (node.tags ?? []).map(normalizeTag);
       events.push({
+        key: `${filePath}::${node.line}`,
         createdDate: extractCreatedDate(node.text),
         doneDate: extractDoneDate(node.text),
         title,
@@ -567,6 +621,12 @@ function collectOpenAndEvents(
 
 interface DeletedEvent {
   date: Date;
+  // The line's own creation and ✅ done-date stamps — markLineDeleted strips
+  // only the column tags, so both survive deletion. Used for the Total open
+  // tasks history (a card finished first and deleted later stopped being
+  // open on its done date, not its deletion date).
+  createdDate: Date | null;
+  doneDate: Date | null;
   title: string;
   isOwnCard: boolean;
   checked: boolean;
@@ -625,6 +685,8 @@ async function collectDeletedEvents(app: App, paths: string[]): Promise<DeletedE
         if (!isNaN(d.getTime())) {
           results.push({
             date: d,
+            createdDate: extractCreatedDate(line),
+            doneDate: extractDoneDate(line),
             title: cleanTaskText(line),
             isOwnCard: indent === 0,
             checked: isCheckedItemText(line),
@@ -641,6 +703,41 @@ async function collectDeletedEvents(app: App, paths: string[]): Promise<DeletedE
     }
   }
   return results;
+}
+
+// Total open tasks at the end of each bucket, by the Open tasks tile's own
+// definition (cards only; Done, Later, Recurrent and every Maybe Someday
+// column excluded), reconstructed back in time from each card's creation
+// stamp and the date it stopped being open work: its ✅ done-date, or its
+// deletion date (whichever came first). A currently open card is matched by
+// key against openCards and counts from its creation on, so the last point
+// equals the tile, given every open card carries a creation stamp (which
+// stampMissingCreatedDates ensures). Column moves aren't recorded anywhere,
+// so a card currently parked in Later/Recurrent/Maybe Someday is left out of
+// every point (excludedFromNew), and a card that sat parked for a while
+// before being finished counts as open from its creation.
+function buildOpenTotals(
+  buckets: Bucket[],
+  events: EventDates[],
+  deletedEvents: DeletedEvent[],
+  openCards: OpenCardRow[]
+): number[] {
+  const openKeys = new Set(openCards.map((c) => `${c.filePath}::${c.line}`));
+  const spans: { created: number; closed: number }[] = [];
+  for (const e of events) {
+    if (!e.isOwnCard || e.excludedFromNew || !e.createdDate) continue;
+    if (openKeys.has(e.key)) spans.push({ created: e.createdDate.getTime(), closed: Infinity });
+    else if (e.doneDate) spans.push({ created: e.createdDate.getTime(), closed: e.doneDate.getTime() });
+  }
+  for (const e of deletedEvents) {
+    if (!e.isOwnCard || !e.createdDate) continue;
+    const closed = e.doneDate ? Math.min(e.doneDate.getTime(), e.date.getTime()) : e.date.getTime();
+    spans.push({ created: e.createdDate.getTime(), closed });
+  }
+  return buckets.map((b) => {
+    const end = b.endExclusive.getTime();
+    return spans.filter((sp) => sp.created < end && sp.closed >= end).length;
+  });
 }
 
 // Builds the "Done this week" tab's card/subtask groups from the already-
@@ -762,7 +859,7 @@ function collectDoneGroups(
   return groups;
 }
 
-// ─── SVG LINE CHART ───────────────────────────────────────────────────────────
+// ─── SVG CHARTS ───────────────────────────────────────────────────────────────
 
 function svgEl<K extends keyof SVGElementTagNameMap>(
   doc: Document,
@@ -776,9 +873,9 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
 
 // A soft grey band behind a Saturday or Sunday slot, drawn first so every
 // later mark (gridlines, bars, zero axis) sits on top of it. Only meaningful
-// where one bucket == one calendar day — renderBarChart (the three short,
-// daily-bucketed ranges), never renderLineChart's weekly buckets, where a
-// single bucket spans a whole week rather than one day.
+// where one bucket == one calendar day — drawChartFrame calls it only for a
+// daily layout. A weekly bucket always starts on a Saturday, so every one of
+// them would be shaded.
 function drawWeekendBands(
   doc: Document,
   svg: SVGSVGElement,
@@ -803,7 +900,7 @@ interface ChartSeries {
   color: string;
   values: number[];
   // Per-bucket list of display lines behind that bucket's value — optional,
-  // consumed only by renderBarChart's tooltips to list the actual
+  // consumed only by the chart tooltips to list the actual
   // tasks/subtasks on hover. A parent header counts as an extra line but
   // isn't itself a counted item,
   // so `labels[i].length` is a line count, not an item count — see
@@ -815,7 +912,7 @@ interface ChartSeries {
   labelCounts?: number[];
 }
 
-// A single series' row inside an open bar-chart tooltip: its color key,
+// A single series' row inside an open chart tooltip: its color key,
 // value, and name — followed by the full list of the actual task/subtask
 // titles behind that number, when the series carries them (every one, not a
 // truncated sample — the count above is redundant with the list otherwise).
@@ -857,21 +954,39 @@ function appendTooltipSeriesRow(tooltip: HTMLElement, s: ChartSeries, i: number)
   }
 }
 
-// A responsive (viewBox-scaled, preserveAspectRatio="none") line chart: 2px
-// series lines, r=4 markers ringed in the surface color, hairline recessive
-// gridlines, a legend row whenever there's more than one series (a single
-// series needs no legend — the chart's own title already names it), and a
-// shared crosshair + single tooltip listing every series' value at the
-// pointer's nearest bucket (a single hit-rect spanning the plot, not
-// per-point hit circles — simpler, and already bigger than the mark).
-function renderLineChart(parent: HTMLElement, doc: Document, buckets: Bucket[], series: ChartSeries[], yMaxOverride?: number, zeroLineColor?: string): void {
-  const VB_W = 760;
-  const VB_H = 200;
-  const PAD = { top: 12, right: 14, bottom: 24, left: 34 };
-  const plotW = VB_W - PAD.left - PAD.right;
-  const plotH = VB_H - PAD.top - PAD.bottom;
+const CHART_VB_W = 760;
+const CHART_VB_H = 200;
+const CHART_PAD = { top: 12, right: 14, bottom: 24, left: 34 };
+
+interface ChartFrame {
+  wrap: HTMLElement;
+  svg: SVGSVGElement;
+  tooltip: HTMLElement;
+  n: number;
+  slotW: number;
+  slotX: (i: number) => number; // left edge of bucket i's slot
+  slotCenter: (i: number) => number;
+  yAt: (v: number) => number;
+  plotTop: number;
+  plotBottom: number;
+}
+
+// Everything the bar and line charts share: legend row, a responsive
+// (viewBox-scaled, preserveAspectRatio="none") SVG, weekend bands (daily
+// layouts only), month separators, gridlines with y labels, x-axis labels,
+// and the hidden tooltip. Both chart kinds divide the plot into the same n
+// equal slots, so a line chart beside a bar chart puts each point exactly
+// over the matching bar's slot. Marks and hover are left to the caller.
+function drawChartFrame(parent: HTMLElement, doc: Document, layout: RangeLayout, series: ChartSeries[], yMaxOverride?: number): ChartFrame {
+  const { buckets } = layout;
+  const plotW = CHART_VB_W - CHART_PAD.left - CHART_PAD.right;
+  const plotH = CHART_VB_H - CHART_PAD.top - CHART_PAD.bottom;
+  const plotTop = CHART_PAD.top;
+  const plotBottom = CHART_VB_H - CHART_PAD.bottom;
   const n = buckets.length;
-  const xAt = (i: number) => (n > 1 ? PAD.left + (plotW * i) / (n - 1) : PAD.left + plotW / 2);
+  const slotW = n > 0 ? plotW / n : plotW;
+  const slotX = (i: number) => CHART_PAD.left + i * slotW;
+  const slotCenter = (i: number) => slotX(i) + slotW / 2;
 
   let yMin = 0;
   // A shared yMaxOverride (passed when this chart is paired with another one
@@ -885,7 +1000,7 @@ function renderLineChart(parent: HTMLElement, doc: Document, buckets: Bucket[], 
   }
   if (yMin === yMax) yMax = yMin + 1;
   const yRange = yMax - yMin;
-  const yAt = (v: number) => PAD.top + plotH - ((v - yMin) / yRange) * plotH;
+  const yAt = (v: number) => plotTop + plotH - ((v - yMin) / yRange) * plotH;
 
   const wrap = parent.createDiv();
   wrap.style.cssText = "position:relative;";
@@ -907,213 +1022,169 @@ function renderLineChart(parent: HTMLElement, doc: Document, buckets: Bucket[], 
   }
 
   const svg = svgEl(doc, "svg", {
-    viewBox: `0 0 ${VB_W} ${VB_H}`,
+    viewBox: `0 0 ${CHART_VB_W} ${CHART_VB_H}`,
     width: "100%",
-    height: VB_H,
+    height: CHART_VB_H,
     preserveAspectRatio: "none",
   });
   svg.style.display = "block";
   wrap.appendChild(svg);
+
+  if (layout.daily) drawWeekendBands(doc, svg, buckets, slotX, slotW, plotTop, plotBottom);
+
+  // Axis groups: consecutive buckets sharing an axisLabel (one day each on
+  // the two short ranges, a whole month on the rest) get one label, centered
+  // under the group's span.
+  const groups: { from: number; to: number; text: string }[] = [];
+  buckets.forEach((b, i) => {
+    const last = groups[groups.length - 1];
+    if (last && last.text === b.axisLabel) last.to = i;
+    else groups.push({ from: i, to: i, text: b.axisLabel });
+  });
+
+  // A grey vertical line where one month's slots end and the next one's
+  // begin. It stops just below the plot, short of the label row, so a
+  // narrow edge month's label (clamped inward below) is never crossed by it.
+  if (layout.monthAxis) {
+    for (const g of groups.slice(1)) {
+      const x = slotX(g.from);
+      const sep = svgEl(doc, "line", { x1: x, x2: x, y1: plotTop, y2: plotBottom + 4, "stroke-width": "1" });
+      sep.style.setProperty("stroke", "var(--text-faint)");
+      sep.style.opacity = "0.7";
+      svg.appendChild(sep);
+    }
+  }
 
   // Gridlines + y-tick labels (3 evenly spaced ticks across the data range).
   const ticks = 3;
   for (let t = 0; t <= ticks; t++) {
     const v = yMin + (yRange * t) / ticks;
     const y = yAt(v);
-    const line = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: y, y2: y, "stroke-width": "1" });
+    const line = svgEl(doc, "line", { x1: CHART_PAD.left, x2: CHART_VB_W - CHART_PAD.right, y1: y, y2: y, "stroke-width": "1" });
     line.style.setProperty("stroke", "var(--background-modifier-border)");
     svg.appendChild(line);
-    const label = svgEl(doc, "text", { x: PAD.left - 6, y: y + 3, "text-anchor": "end", "font-size": "9" });
+    const label = svgEl(doc, "text", { x: CHART_PAD.left - 6, y: y + 3, "text-anchor": "end", "font-size": "9" });
     label.style.setProperty("fill", "var(--kb-text)");
     label.style.opacity = "0.6";
     label.textContent = String(Math.round(v));
     svg.appendChild(label);
   }
 
-  // A bolder zero axis, when zero actually falls strictly inside the data's
-  // range (e.g. Net change, which can dip negative) rather than sitting at
-  // one of the ticks above. An all-non-negative series (a plain count) never
-  // triggers this — its zero is already the plot's own bottom edge.
-  if (yMin < 0 && yMax > 0) {
-    const zeroLine = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: yAt(0), y2: yAt(0), "stroke-width": "1.5" });
-    zeroLine.style.setProperty("stroke", zeroLineColor ?? "var(--kb-text)");
-    zeroLine.style.opacity = zeroLineColor ? "0.7" : "0.45";
-    svg.appendChild(zeroLine);
-  }
-
-  // Sparse x-axis labels — never one per point (see dataviz mark spec).
-  const stride = Math.max(1, Math.ceil(n / 6));
-  const labelIndices = new Set<number>();
-  for (let i = 0; i < n; i += stride) labelIndices.add(i);
-  labelIndices.add(n - 1);
-  for (const i of labelIndices) {
-    const label = svgEl(doc, "text", { x: xAt(i), y: VB_H - 4, "text-anchor": "middle", "font-size": "9" });
+  // A month group can be a single narrow slot at either end of the range
+  // (e.g. a week-old new month on This year), so its label's center is
+  // clamped to keep a three-letter month name inside the plot.
+  const MONTH_LABEL_HALF_W = 10;
+  for (const g of groups) {
+    let x = (slotX(g.from) + slotX(g.to) + slotW) / 2;
+    if (layout.monthAxis) {
+      x = Math.min(Math.max(x, CHART_PAD.left + MONTH_LABEL_HALF_W), CHART_VB_W - CHART_PAD.right - MONTH_LABEL_HALF_W);
+    }
+    const label = svgEl(doc, "text", { x, y: CHART_VB_H - 4, "text-anchor": "middle", "font-size": "9" });
     label.style.setProperty("fill", "var(--kb-text)");
     label.style.opacity = "0.6";
-    label.textContent = buckets[i].label;
+    label.textContent = g.text;
     svg.appendChild(label);
   }
 
-  // Series lines + markers.
-  for (const s of series) {
-    const d = s.values.map((v, i) => `${i === 0 ? "M" : "L"} ${xAt(i)},${yAt(v)}`).join(" ");
-    const path = svgEl(doc, "path", { d, fill: "none", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" });
-    path.style.setProperty("stroke", s.color);
-    svg.appendChild(path);
-    s.values.forEach((v, i) => {
-      const c = svgEl(doc, "circle", { cx: xAt(i), cy: yAt(v), r: "4", "stroke-width": "2" });
-      c.style.setProperty("fill", s.color);
-      c.style.setProperty("stroke", "var(--background-primary)");
-      svg.appendChild(c);
-    });
-  }
+  const tooltip = wrap.createDiv();
+  tooltip.style.cssText =
+    "position:absolute;pointer-events:none;max-width:650px;background:var(--background-primary);border:1px solid var(--background-modifier-border);" +
+    "border-radius:6px;padding:6px 9px;font-size:.8em;color:var(--kb-text);box-shadow:0 2px 6px rgba(0,0,0,.15);display:none;white-space:normal;z-index:5;";
 
-  // Crosshair + hit-rect + HTML tooltip overlay.
-  const crosshair = svgEl(doc, "line", { x1: 0, x2: 0, y1: PAD.top, y2: VB_H - PAD.bottom, "stroke-width": "1" });
+  return { wrap, svg, tooltip, n, slotW, slotX, slotCenter, yAt, plotTop, plotBottom };
+}
+
+// Fills and shows the frame's tooltip for bucket i — its date header, then
+// one appendTooltipSeriesRow per series — beside the slot's center, flipped
+// to the slot's left when it would overflow the chart's right edge.
+function showChartTooltip(frame: ChartFrame, buckets: Bucket[], series: ChartSeries[], i: number): void {
+  const { tooltip, svg } = frame;
+  const rect = svg.getBoundingClientRect();
+  const xPix = (frame.slotCenter(i) / CHART_VB_W) * rect.width;
+  tooltip.empty();
+  tooltip.createDiv({ text: buckets[i].label, attr: { style: "font-weight:600;margin-bottom:3px;" } });
+  for (const s of series) appendTooltipSeriesRow(tooltip, s, i);
+  tooltip.style.display = "";
+  const tw = tooltip.offsetWidth;
+  let left = xPix + 10;
+  if (left + tw > rect.width) left = xPix - tw - 10;
+  tooltip.style.left = `${Math.max(0, left)}px`;
+  tooltip.style.top = "4px";
+}
+
+// A line chart on the shared frame — used for a running level (Total open
+// tasks) rather than a per-bucket count. Points sit at slot centers, so the
+// line lines up with the bar charts' slots. 2px series lines; r=4 markers
+// ringed in the surface color on every point unless the series is too
+// dense for them (the year-long weekly ranges), in which case only the
+// hovered point gets one. Hover is per-slot, like the bar chart: a
+// crosshair at the slot's center and a tooltip with every series' value.
+function renderLineChart(parent: HTMLElement, doc: Document, layout: RangeLayout, series: ChartSeries[], yMaxOverride?: number): void {
+  const frame = drawChartFrame(parent, doc, layout, series, yMaxOverride);
+  const { svg, n, slotX, slotW, slotCenter, yAt, plotTop, plotBottom } = frame;
+  const showMarkers = n <= 31;
+
+  const crosshair = svgEl(doc, "line", { x1: 0, x2: 0, y1: plotTop, y2: plotBottom, "stroke-width": "1" });
   crosshair.style.setProperty("stroke", "var(--kb-text)");
   crosshair.style.opacity = "0.35";
   crosshair.style.display = "none";
   svg.appendChild(crosshair);
 
-  const hit = svgEl(doc, "rect", { x: PAD.left, y: 0, width: plotW, height: VB_H, fill: "transparent" });
-  svg.appendChild(hit);
+  const hoverMarkers: SVGCircleElement[] = [];
+  for (const s of series) {
+    const d = s.values.map((v, i) => `${i === 0 ? "M" : "L"} ${slotCenter(i)},${yAt(v)}`).join(" ");
+    const path = svgEl(doc, "path", { d, fill: "none", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" });
+    path.style.setProperty("stroke", s.color);
+    svg.appendChild(path);
+    const marker = (cx: number, cy: number) => {
+      const c = svgEl(doc, "circle", { cx, cy, r: "4", "stroke-width": "2" });
+      c.style.setProperty("fill", s.color);
+      c.style.setProperty("stroke", "var(--background-primary)");
+      svg.appendChild(c);
+      return c;
+    };
+    if (showMarkers) s.values.forEach((v, i) => marker(slotCenter(i), yAt(v)));
+    const hover = marker(0, 0);
+    hover.style.display = "none";
+    hoverMarkers.push(hover);
+  }
 
-  const tooltip = wrap.createDiv();
-  tooltip.style.cssText =
-    "position:absolute;pointer-events:none;background:var(--background-primary);border:1px solid var(--background-modifier-border);" +
-    "border-radius:6px;padding:6px 9px;font-size:.8em;color:var(--kb-text);box-shadow:0 2px 6px rgba(0,0,0,.15);display:none;white-space:nowrap;z-index:5;";
+  for (let i = 0; i < n; i++) {
+    const hit = svgEl(doc, "rect", { x: slotX(i), y: 0, width: slotW, height: CHART_VB_H, fill: "transparent" });
+    svg.appendChild(hit);
 
-  const move = (clientX: number) => {
-    const rect = svg.getBoundingClientRect();
-    if (!rect.width) return;
-    const relX = ((clientX - rect.left) / rect.width) * VB_W;
-    const stepX = n > 1 ? plotW / (n - 1) : plotW;
-    let idx = Math.round((relX - PAD.left) / stepX);
-    idx = Math.max(0, Math.min(n - 1, idx));
-
-    const xPix = (xAt(idx) / VB_W) * rect.width;
-    crosshair.setAttribute("x1", String(xAt(idx)));
-    crosshair.setAttribute("x2", String(xAt(idx)));
-    crosshair.style.display = "";
-
-    tooltip.empty();
-    tooltip.createDiv({ text: buckets[idx].label, attr: { style: "font-weight:600;margin-bottom:3px;" } });
-    for (const s of series) {
-      const row = tooltip.createDiv();
-      row.style.cssText = "display:flex;align-items:center;gap:6px;";
-      const key = row.createSpan();
-      key.style.cssText = `width:10px;height:2px;background:${s.color};display:inline-block;flex:none;`;
-      row.createSpan({ text: String(s.values[idx]), attr: { style: "font-weight:600;" } });
-      row.createSpan({ text: s.name, attr: { style: "opacity:.75;" } });
-    }
-    tooltip.style.display = "";
-    const tw = tooltip.offsetWidth;
-    let left = xPix + 10;
-    if (left + tw > rect.width) left = xPix - tw - 10;
-    tooltip.style.left = `${Math.max(0, left)}px`;
-    tooltip.style.top = "4px";
-  };
-
-  hit.addEventListener("pointermove", (e) => move((e as PointerEvent).clientX));
-  hit.addEventListener("pointerleave", () => {
-    crosshair.style.display = "none";
-    tooltip.style.display = "none";
-  });
+    hit.addEventListener("pointerenter", () => {
+      const x = slotCenter(i);
+      crosshair.setAttribute("x1", String(x));
+      crosshair.setAttribute("x2", String(x));
+      crosshair.style.display = "";
+      series.forEach((s, si) => {
+        hoverMarkers[si].setAttribute("cx", String(x));
+        hoverMarkers[si].setAttribute("cy", String(yAt(s.values[i])));
+        hoverMarkers[si].style.display = "";
+      });
+      showChartTooltip(frame, layout.buckets, series, i);
+    });
+    hit.addEventListener("pointerleave", () => {
+      crosshair.style.display = "none";
+      for (const m of hoverMarkers) m.style.display = "none";
+      frame.tooltip.style.display = "none";
+    });
+  }
 }
 
-// A responsive grouped bar chart for the short (daily-bucketed) ranges —
-// small discrete day-level counts read better as bars than as a line. Same
-// legend/gridline/axis-label conventions as renderLineChart: 4px rounded
-// bar ends, a 2px surface gap between bars in the same group, bars grow from
-// a single zero baseline (so a negative value, e.g. net change, extends
-// below it instead of needing a second scale). Hover is per-bucket (not
-// per-bar): one hit-rect per slot lifts that slot's bars slightly and shows
-// a single tooltip listing every series' value there, same as the line
-// chart's crosshair — the pointer never has to land on a specific bar.
-function renderBarChart(parent: HTMLElement, doc: Document, buckets: Bucket[], series: ChartSeries[], yMaxOverride?: number, zeroLineColor?: string): void {
-  const VB_W = 760;
-  const VB_H = 200;
-  const PAD = { top: 12, right: 14, bottom: 24, left: 34 };
-  const plotW = VB_W - PAD.left - PAD.right;
-  const plotH = VB_H - PAD.top - PAD.bottom;
-  const n = buckets.length;
-  const slotW = n > 0 ? plotW / n : plotW;
-  const slotX = (i: number) => PAD.left + i * slotW;
-
-  let yMin = 0;
-  // A shared yMaxOverride (passed when this chart is paired with another one
-  // in the same row) keeps both charts' gridlines at the same scale, so the
-  // two are directly comparable at a glance instead of each auto-scaling to
-  // its own data and coincidentally lining up gridlines with different values.
-  let yMax = yMaxOverride ?? 0;
-  for (const s of series) for (const v of s.values) {
-    if (v < yMin) yMin = v;
-    if (yMaxOverride === undefined && v > yMax) yMax = v;
-  }
-  if (yMin === yMax) yMax = yMin + 1;
-  const yRange = yMax - yMin;
-  const yAt = (v: number) => PAD.top + plotH - ((v - yMin) / yRange) * plotH;
+// A grouped bar chart on the shared frame — every range's per-bucket counts
+// (opened, done, deleted, net change) read as bars: 4px rounded bar ends, a
+// 2px surface gap between bars in the same group, bars grow from a single
+// zero baseline (so a negative value, e.g. net change, extends below it
+// instead of needing a second scale). Hover is per-bucket (not per-bar):
+// one hit-rect per slot lifts that slot's bars slightly and shows a single
+// tooltip listing every series' value there — the pointer never has to
+// land on a specific bar.
+function renderBarChart(parent: HTMLElement, doc: Document, layout: RangeLayout, series: ChartSeries[], yMaxOverride?: number, zeroLineColor?: string): void {
+  const frame = drawChartFrame(parent, doc, layout, series, yMaxOverride);
+  const { svg, n, slotX, slotW, yAt } = frame;
   const zeroY = yAt(0);
-
-  const wrap = parent.createDiv();
-  wrap.style.cssText = "position:relative;";
-
-  // A single series needs no legend box (the chart's title already names
-  // it) — but the row is still reserved, just hidden, so this chart's plot
-  // starts at the same height as a paired chart that DOES have a multi-
-  // series legend. Otherwise the two charts' y-axes drift out of alignment
-  // despite sharing the same value scale (sharedMax above only aligns the
-  // scale, not the vertical offset the legend row itself takes up).
-  const legend = wrap.createDiv();
-  legend.style.cssText = `display:flex;gap:16px;flex-wrap:wrap;margin-bottom:6px;font-size:.82em;${series.length > 1 ? "" : "visibility:hidden;"}`;
-  for (const s of series) {
-    const row = legend.createDiv();
-    row.style.cssText = "display:flex;align-items:center;gap:6px;";
-    const dot = row.createSpan();
-    dot.style.cssText = `width:9px;height:9px;border-radius:50%;background:${s.color};display:inline-block;flex:none;`;
-    row.createSpan({ text: s.name, attr: { style: "color:var(--kb-text);opacity:.85;" } });
-  }
-
-  const svg = svgEl(doc, "svg", {
-    viewBox: `0 0 ${VB_W} ${VB_H}`,
-    width: "100%",
-    height: VB_H,
-    preserveAspectRatio: "none",
-  });
-  svg.style.display = "block";
-  wrap.appendChild(svg);
-
-  drawWeekendBands(doc, svg, buckets, slotX, slotW, PAD.top, VB_H - PAD.bottom);
-
-  const ticks = 3;
-  for (let t = 0; t <= ticks; t++) {
-    const v = yMin + (yRange * t) / ticks;
-    const y = yAt(v);
-    const line = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: y, y2: y, "stroke-width": "1" });
-    line.style.setProperty("stroke", "var(--background-modifier-border)");
-    svg.appendChild(line);
-    const label = svgEl(doc, "text", { x: PAD.left - 6, y: y + 3, "text-anchor": "end", "font-size": "9" });
-    label.style.setProperty("fill", "var(--kb-text)");
-    label.style.opacity = "0.6";
-    label.textContent = String(Math.round(v));
-    svg.appendChild(label);
-  }
-
-  // Every bucket gets its own label rather than a sparse subset — the day
-  // words (Today/Yesterday/Sun/Mon/...) this chart is normally fed are short
-  // enough that even a 2-3 week span fits without crowding. Only a much
-  // longer, wider-labeled run (e.g. "7/21" dates) falls back to thinning.
-  const stride = n <= 16 ? 1 : Math.max(1, Math.ceil(n / 8));
-  const labelIndices = new Set<number>();
-  for (let i = 0; i < n; i += stride) labelIndices.add(i);
-  labelIndices.add(n - 1);
-  for (const i of labelIndices) {
-    const label = svgEl(doc, "text", { x: slotX(i) + slotW / 2, y: VB_H - 4, "text-anchor": "middle", "font-size": "9" });
-    label.style.setProperty("fill", "var(--kb-text)");
-    label.style.opacity = "0.6";
-    label.textContent = buckets[i].label;
-    svg.appendChild(label);
-  }
 
   // Bars: each slot holds series.length bars side by side, separated by a
   // 2px surface-color gap. Each bar is capped at 32px, so a wide slot leaves
@@ -1124,7 +1195,7 @@ function renderBarChart(parent: HTMLElement, doc: Document, buckets: Bucket[], s
   const rawBarW = (rawGroupW - GAP * (series.length - 1)) / series.length;
   const barW = Math.max(2, Math.min(32, rawBarW));
   const groupW = barW * series.length + GAP * (series.length - 1);
-  const slotBarEls: SVGRectElement[][] = buckets.map(() => []);
+  const slotBarEls: SVGRectElement[][] = layout.buckets.map(() => []);
 
   for (let i = 0; i < n; i++) {
     const groupX = slotX(i) + (slotW - groupW) / 2;
@@ -1145,38 +1216,22 @@ function renderBarChart(parent: HTMLElement, doc: Document, buckets: Bucket[], s
   // negative. Bolder than the recessive tick gridlines above — it's the one
   // line every bar actually measures from, so it reads as the chart's real
   // axis rather than blending into the grid.
-  const zeroLine = svgEl(doc, "line", { x1: PAD.left, x2: VB_W - PAD.right, y1: zeroY, y2: zeroY, "stroke-width": "1.5" });
+  const zeroLine = svgEl(doc, "line", { x1: CHART_PAD.left, x2: CHART_VB_W - CHART_PAD.right, y1: zeroY, y2: zeroY, "stroke-width": "1.5" });
   zeroLine.style.setProperty("stroke", zeroLineColor ?? "var(--kb-text)");
   zeroLine.style.opacity = zeroLineColor ? "0.7" : "0.45";
   svg.appendChild(zeroLine);
 
-  const tooltip = wrap.createDiv();
-  tooltip.style.cssText =
-    "position:absolute;pointer-events:none;max-width:650px;background:var(--background-primary);border:1px solid var(--background-modifier-border);" +
-    "border-radius:6px;padding:6px 9px;font-size:.8em;color:var(--kb-text);box-shadow:0 2px 6px rgba(0,0,0,.15);display:none;white-space:normal;z-index:5;";
-
   for (let i = 0; i < n; i++) {
-    const hit = svgEl(doc, "rect", { x: slotX(i), y: 0, width: slotW, height: VB_H, fill: "transparent" });
+    const hit = svgEl(doc, "rect", { x: slotX(i), y: 0, width: slotW, height: CHART_VB_H, fill: "transparent" });
     svg.appendChild(hit);
 
     hit.addEventListener("pointerenter", () => {
       for (const bar of slotBarEls[i]) bar.style.opacity = "0.75";
-
-      const rect = svg.getBoundingClientRect();
-      const xPix = ((slotX(i) + slotW / 2) / VB_W) * rect.width;
-      tooltip.empty();
-      tooltip.createDiv({ text: buckets[i].label, attr: { style: "font-weight:600;margin-bottom:3px;" } });
-      for (const s of series) appendTooltipSeriesRow(tooltip, s, i);
-      tooltip.style.display = "";
-      const tw = tooltip.offsetWidth;
-      let left = xPix + 10;
-      if (left + tw > rect.width) left = xPix - tw - 10;
-      tooltip.style.left = `${Math.max(0, left)}px`;
-      tooltip.style.top = "4px";
+      showChartTooltip(frame, layout.buckets, series, i);
     });
     hit.addEventListener("pointerleave", () => {
       for (const bar of slotBarEls[i]) bar.style.opacity = "1";
-      tooltip.style.display = "none";
+      frame.tooltip.style.display = "none";
     });
   }
 }
@@ -1385,7 +1440,8 @@ export class KanbanStatisticsView extends ItemView {
       tile("Done this week", String(doneThisWeek), "Cards or subtasks whose ✅ done-date stamp falls in the last 7 days (today and the 6 days before it).");
       tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today − creation date) across open cards (same definition as the Open tasks tile) with a recorded creation date. Cards with no recorded date aren't counted.");
 
-      const buckets = buildBuckets(this.rangeMode);
+      const layout = buildRangeLayout(this.rangeMode);
+      const { buckets } = layout;
       // "Newly opened" — same card-only granularity as the New this week tile
       // (and Open tasks), and the same Later/Recurrent/Maybe Someday
       // exclusion — but, like that tile, deliberately still counts a Done
@@ -1428,12 +1484,7 @@ export class KanbanStatisticsView extends ItemView {
       // own, so a bad week doesn't stay baked into every bar after it.
       const netChange = buckets.map((_, i) => openedCounts[i] - doneCounts[i] - deletedCounts[i]);
 
-      const isLongRange = isLongRangeMode(this.rangeMode);
-      const renderChart = isLongRange ? renderLineChart : renderBarChart;
-      // Done/Deleted uses the same grouped-bar chart as Newly opened (Done
-      // and Deleted side by side within each slot) in bar mode, falling back
-      // to two plain overlaid lines for the long, weekly-bucketed ranges.
-      const renderDoneDeletedChart = isLongRange ? renderLineChart : renderBarChart;
+      const openTotals = buildOpenTotals(buckets, events, deletedEvents, openCards);
 
       // Newly opened and Done/Deleted sit side by side specifically to be
       // compared at a glance, so they share one y-axis scale (the taller of
@@ -1441,26 +1492,55 @@ export class KanbanStatisticsView extends ItemView {
       // its own plot height with unrelated tick values.
       const sharedMax = Math.max(0, ...openedCounts, ...doneCounts, ...deletedCounts);
 
-      const chartRow = container.createDiv();
-      chartRow.style.cssText = "display:flex;gap:20px;flex-wrap:wrap;margin-bottom:28px;";
+      const chartTitle = (wrap: HTMLElement, text: string, explain?: string) => {
+        const h = wrap.createEl("h3", { text, attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
+        if (explain) {
+          h.title = explain;
+          h.style.cursor = "help";
+        }
+      };
+      const chartRow = () => {
+        const row = container.createDiv();
+        row.style.cssText = "display:flex;gap:20px;flex-wrap:wrap;margin-bottom:28px;";
+        return row;
+      };
+      const chartCell = (row: HTMLElement) => {
+        const cell = row.createDiv();
+        cell.style.cssText = "flex:1;min-width:320px;";
+        return cell;
+      };
 
-      const chart1Wrap = chartRow.createDiv();
-      chart1Wrap.style.cssText = "flex:1;min-width:320px;";
-      chart1Wrap.createEl("h3", { text: "Newly opened", attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
-      renderChart(chart1Wrap, doc, buckets, [{ name: "Newly opened", color: config.colorChartOpened, values: openedCounts, labels: openedTitles, labelCounts: openedListedCounts }], sharedMax);
+      const flowRow = chartRow();
+      const chart1Wrap = chartCell(flowRow);
+      chartTitle(chart1Wrap, "Newly opened");
+      renderBarChart(chart1Wrap, doc, layout, [{ name: "Newly opened", color: config.colorChartOpened, values: openedCounts, labels: openedTitles, labelCounts: openedListedCounts }], sharedMax);
 
-      const chart2Wrap = chartRow.createDiv();
-      chart2Wrap.style.cssText = "flex:1;min-width:320px;";
-      chart2Wrap.createEl("h3", { text: "Done / Deleted", attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
-      renderDoneDeletedChart(chart2Wrap, doc, buckets, [
+      // Done and Deleted side by side within each slot.
+      const chart2Wrap = chartCell(flowRow);
+      chartTitle(chart2Wrap, "Done / Deleted");
+      renderBarChart(chart2Wrap, doc, layout, [
         { name: "Done", color: config.colorChartDone, values: doneCounts, labels: doneTitles, labelCounts: doneListedCounts },
         { name: "Deleted", color: config.colorChartDeleted, values: deletedCounts, labels: deletedTitles, labelCounts: deletedListedCounts },
       ], sharedMax);
 
-      const chart3Wrap = container.createDiv();
-      chart3Wrap.style.cssText = "margin-bottom:28px;";
-      chart3Wrap.createEl("h3", { text: "Net change", attr: { style: "margin:0 0 8px;color:var(--kb-text);font-size:1em;" } });
-      renderChart(chart3Wrap, doc, buckets, [{ name: "Net change", color: "var(--kb-accent)", values: netChange }], undefined, config.colorChartZeroAxis);
+      // The backlog's per-bucket change (Net change) next to its level (Total
+      // open tasks). Each keeps its own y-scale: one is a small signed
+      // difference, the other a running total, so a shared scale would
+      // flatten one.
+      const levelRow = chartRow();
+      const chart3Wrap = chartCell(levelRow);
+      chartTitle(chart3Wrap, "Net change");
+      renderBarChart(chart3Wrap, doc, layout, [{ name: "Net change", color: "var(--kb-accent)", values: netChange }], undefined, config.colorChartZeroAxis);
+
+      const chart4Wrap = chartCell(levelRow);
+      chartTitle(
+        chart4Wrap,
+        "Total open tasks",
+        "Open cards (same definition as the Open tasks tile) at the end of each day or week, reconstructed from each card's creation, ✅ done and deleted dates. " +
+          "Cards currently in Later, Recurrent or a Maybe Someday column are left out of every point, since column moves aren't recorded. " +
+          "Net change also counts subtasks, so a step in this line can differ from that bucket's net change."
+      );
+      renderLineChart(chart4Wrap, doc, layout, [{ name: "Open tasks", color: config.colorChartOpenTotal, values: openTotals }]);
 
       const tabBar = container.createDiv();
       tabBar.style.cssText = "display:flex;gap:4px;border:1px solid var(--background-modifier-border);border-radius:6px;padding:2px;margin-bottom:12px;width:fit-content;";

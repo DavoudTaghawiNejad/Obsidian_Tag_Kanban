@@ -78,6 +78,7 @@ export interface KanbanSettings {
   hueChartOpened: number | null;
   hueChartDone: number | null;
   hueChartDeleted: number | null;
+  hueChartOpenTotal: number | null;
   hueChartZeroAxis: number | null;
   // Column title text: a hue-selectable dark color at Font color's own
   // Saturation/Lightness. White is substituted per-column when that
@@ -160,6 +161,7 @@ export const DEFAULT_COLORS = {
   hueChartOpened: null as number | null,
   hueChartDone: null as number | null,
   hueChartDeleted: null as number | null,
+  hueChartOpenTotal: null as number | null,
   hueChartZeroAxis: null as number | null,
   hueColumnTitle: 225,
   textContrastThreshold: 45,
@@ -1204,7 +1206,7 @@ class KanbanSettingTab extends PluginSettingTab {
     plainSlider(
       containerEl,
       "Chart saturation",
-      "Shared saturation for the four chart colors below, independent of the general Saturation above.",
+      "Shared saturation for the five chart colors below, independent of the general Saturation above.",
       () => s.chartSaturation,
       (v) => { s.chartSaturation = v; },
       "kb-saturation"
@@ -1213,7 +1215,7 @@ class KanbanSettingTab extends PluginSettingTab {
     plainSlider(
       containerEl,
       "Chart lightness",
-      "Shared lightness for the four chart colors below, independent of the general Lightness above.",
+      "Shared lightness for the five chart colors below, independent of the general Lightness above.",
       () => s.chartLightness,
       (v) => { s.chartLightness = v; },
       "kb-lightness"
@@ -1233,6 +1235,11 @@ class KanbanSettingTab extends PluginSettingTab {
       containerEl, "Deleted", "Bar color for cards and subtasks deleted in the selected range.",
       () => s.hueChartDeleted, (v) => { s.hueChartDeleted = v; }, s.chartLightness,
       { nullable: true, nullSuffix: " (using the theme's red)" }, s.chartSaturation
+    );
+    hueSetting(
+      containerEl, "Total open tasks", "Line color for the Total open tasks chart.",
+      () => s.hueChartOpenTotal, (v) => { s.hueChartOpenTotal = v; }, s.chartLightness,
+      { nullable: true, nullSuffix: " (using the theme's purple)" }, s.chartSaturation
     );
     hueSetting(
       containerEl, "Net change zero axis", "Color of the emphasized zero line on the Net change chart.",

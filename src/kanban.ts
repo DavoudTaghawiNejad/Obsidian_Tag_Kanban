@@ -81,6 +81,7 @@ export interface KanbanConfig {
   colorChartOpened: string;
   colorChartDone: string;
   colorChartDeleted: string;
+  colorChartOpenTotal: string;
   colorChartZeroAxis: string;
   // Resolved for the current device (desktop vs. mobile) — empty means "use default".
   fontSizeColumnTitle: string;
@@ -257,6 +258,7 @@ export function buildConfig(settings: KanbanSettings): KanbanConfig {
     colorChartOpened: chartHex(settings.hueChartOpened, "var(--color-blue)"),
     colorChartDone: chartHex(settings.hueChartDone, "var(--color-green)"),
     colorChartDeleted: chartHex(settings.hueChartDeleted, "var(--color-red)"),
+    colorChartOpenTotal: chartHex(settings.hueChartOpenTotal, "var(--color-purple)"),
     colorChartZeroAxis: chartHex(settings.hueChartZeroAxis, "var(--color-orange)"),
     fontSizeColumnTitle: (Platform.isMobile
       ? settings.fontSizeColumnTitleMobile
