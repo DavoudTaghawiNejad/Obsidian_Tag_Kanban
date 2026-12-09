@@ -25,6 +25,11 @@ export interface KanbanSettings {
   // layout ignores these and always uses full width.
   columnMinWidth: number;
   columnMaxWidth: number;
+  // Multiple of the normal column width a column widens to while one of its
+  // cards is expanded (desktop only). The column also grows into any empty
+  // space to the right of the board, whichever is wider, but never past the
+  // width at which none of its text wraps.
+  expandedColumnWidthMultiplier: number;
   // ── Colors ─────────────────────────────────────────────────────────────
   // Every color choice is its own independent Hue (0-360). Saturation and
   // Lightness are shared/central (colorSaturation, colorLightness) for
@@ -184,6 +189,7 @@ export const DEFAULT_SETTINGS: KanbanSettings = {
   keepLastExpandedMinutes: 5,
   columnMinWidth: 180,
   columnMaxWidth: 260,
+  expandedColumnWidthMultiplier: 3,
   ...DEFAULT_COLORS,
   columnMaxCards: [],
   fontDate: "",
@@ -913,7 +919,7 @@ class KanbanSettingTab extends PluginSettingTab {
 
     containerEl.createEl("h4", { text: "Column width" });
     containerEl.createEl("p", {
-      text: "Minimum and maximum width (px) each column flexes between on desktop. Narrow/mobile layout always uses full width regardless of these values.",
+      text: "Minimum and maximum width (px) each column flexes between on desktop, and how far a column widens while one of its cards is expanded. Narrow/mobile layout always uses full width regardless of these values.",
       attr: { style: "color:var(--text-muted);font-size:.85em;margin-top:-6px;" },
     });
 
@@ -941,6 +947,25 @@ class KanbanSettingTab extends PluginSettingTab {
         text.setValue(String(this.plugin.settings.columnMaxWidth)).onChange(async (value) => {
           const n = parseInt(value.trim(), 10);
           this.plugin.settings.columnMaxWidth = Number.isFinite(n) && n >= 100 ? n : DEFAULT_SETTINGS.columnMaxWidth;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Expanded column width")
+      .setDesc(
+        "While a card is expanded, its column widens to this multiple of the normal column width (1–5), ignoring the maximum above. If the board leaves empty space on its right, the column also grows to fill that space. Either way it stops at the width where none of the column's text wraps any more. 1 means it only fills the empty space."
+      )
+      .addText((text) => {
+        text.inputEl.type = "number";
+        text.inputEl.min = "1";
+        text.inputEl.max = "5";
+        text.inputEl.step = "0.25";
+        text.inputEl.style.width = "5em";
+        text.setValue(String(this.plugin.settings.expandedColumnWidthMultiplier)).onChange(async (value) => {
+          const n = parseFloat(value.trim());
+          this.plugin.settings.expandedColumnWidthMultiplier =
+            Number.isFinite(n) ? Math.min(5, Math.max(1, n)) : DEFAULT_SETTINGS.expandedColumnWidthMultiplier;
           await this.plugin.saveSettings();
         });
       });

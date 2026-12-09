@@ -60,6 +60,9 @@ export interface KanbanConfig {
   // clamps max to never fall below min, so the rendered CSS is always valid.
   columnMinWidth: number;
   columnMaxWidth: number;
+  // Multiple of the normal column width (see --kb-col-w in buildBoard) a
+  // column widens to while one of its cards is expanded. 1-5.
+  expandedColumnWidthMultiplier: number;
   colorAccent: string;
   colorLink: string;
   colorFamilySelf: string;
@@ -191,6 +194,7 @@ export function buildConfig(settings: KanbanSettings): KanbanConfig {
   const colorTextContrastThreshold = clamp(settings.textContrastThreshold ?? 45, 0, 108);
   const columnMinWidth = clamp(settings.columnMinWidth ?? 180, 100, 400);
   const columnMaxWidth = clamp(settings.columnMaxWidth ?? 260, columnMinWidth, 600);
+  const expandedColumnWidthMultiplier = clamp(settings.expandedColumnWidthMultiplier ?? 3, 1, 5);
   // Bold/Italic/Italic each shift up to ±50% away from Text lightness.
   const boldL = clamp(textL + (settings.boldLightnessDelta ?? 0), 0, 100);
   const italicStarL = clamp(textL + (settings.italicStarLightnessDelta ?? 0), 0, 100);
@@ -240,6 +244,7 @@ export function buildConfig(settings: KanbanSettings): KanbanConfig {
     columnTitleShadowLength: clamp(settings.columnTitleShadowLength ?? 2, 0, 10),
     columnMinWidth,
     columnMaxWidth,
+    expandedColumnWidthMultiplier,
     colorLink: textHex(settings.hueLink),
     colorDate: textHex(settings.hueDate) || "#7ab8e8",
     colorBold: textHueHex(settings.hueBold, boldL),
@@ -5437,10 +5442,14 @@ function createCardHTML(
   // A promoted sub-task shows a link back to its parent card instead of the
   // plain "from: <file>" line — clicking the name expands/reveals the parent
   // (see onParentLinkClick); the source-doc icon still opens the file either way.
+  // The link is a one-line preview that is cut off with an ellipsis rather
+  // than wrapped, so contain:inline-size keeps its full text out of the
+  // column's max-content width: it never wraps, so it shouldn't widen an
+  // expanded column (see the :has(details[open]) rule in buildBoard).
   const parentEntry = item.parentRef || null;
   const badge = parentEntry
     ? `<div class="kb-parent-row" data-parent-file="${item.filePath}" data-parent-line="${parentEntry.item.line}" style="margin-top:8px;font-size:.8em;color:${textColor};display:flex;align-items:center;gap:5px;">
-         <span class="kb-parent-link" title="Open parent card" style="cursor:pointer;color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${buildParentPreviewHTML(parentEntry.item.text, config, vaultName)}</span>
+         <span class="kb-parent-link" title="Open parent card" style="cursor:pointer;color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;contain:inline-size;">${buildParentPreviewHTML(parentEntry.item.text, config, vaultName)}</span>
          ${sourceIcon}
        </div>`
     : `<div style="margin-top:8px;font-size:.8em;color:${textColor};display:flex;align-items:center;gap:5px;">
@@ -5933,9 +5942,15 @@ function updateColumnChrome(
   activeNorm: string,
   doc: Document
 ): void {
+  // Wide mode: every column starts at the normal width --kb-col-w (set on
+  // #kanban-wrapper by buildBoard, already clamped to min/max) and never
+  // grows past it, but may shrink toward min-width when an expanded column
+  // (see the :has(details[open]) rule in buildBoard's stylesheet) needs the
+  // room. With nothing expanded this lays out exactly like flex:1 between
+  // min-width and max-width.
   const colStyle = isNarrow
     ? `width:calc(100% - 16px);margin:0 8px 20px;padding:10px;`
-    : `flex:1;min-width:${config.columnMinWidth}px;max-width:${config.columnMaxWidth}px;padding:10px 0 10px 0;margin:0;display:flex;flex-direction:column;`;
+    : `flex:0 1 var(--kb-col-w);min-width:${config.columnMinWidth}px;max-width:${config.columnMaxWidth}px;padding:10px 0 10px 0;margin:0;display:flex;flex-direction:column;`;
   // Narrow mode never set an explicit `display` before (every column but the
   // active one simply didn't exist) — matching that means "block" (a div's
   // default), not "flex", for the visible one; only "none" is new here.
@@ -6083,6 +6098,30 @@ function reconcileColumns(
   }
 }
 
+// #kb-search-bar has no width of its own, so it defaults to the full pane
+// width — matching #kanban-scroll's box, not the columns actually painted
+// inside it. Columns stop growing at columnMaxWidth each, and an expanded
+// column stops at its text's max-content width, so the columns can fall
+// short of the pane, and the search bar then visibly overruns the board.
+// Cap it to the columns' combined rendered width; a cap wider than the pane
+// (an overflowing/scrolling board) has no effect. Run by buildBoard and,
+// since expanding/collapsing a card or resizing the pane resizes columns
+// without a re-render, by attachListeners' ResizeObserver on the columns.
+// Narrow mode already renders the active column near full width, so it's
+// left unconstrained there.
+function syncSearchBarWidth(wrapper: HTMLElement): void {
+  const searchBar = wrapper.querySelector<HTMLElement>("#kb-search-bar");
+  if (!searchBar) return;
+  if (wrapper.dataset.narrow === "1") {
+    searchBar.style.maxWidth = "";
+    return;
+  }
+  const boardContentWidth = Array.from(
+    wrapper.querySelectorAll<HTMLElement>("#kanban-scroll > [data-col-container]")
+  ).reduce((sum, el) => sum + el.getBoundingClientRect().width, 0);
+  searchBar.style.maxWidth = boardContentWidth > 0 ? `${boardContentWidth}px` : "";
+}
+
 export async function buildBoard(
   app: App,
   containerEl: HTMLElement,
@@ -6214,7 +6253,23 @@ export async function buildBoard(
   if (!_colorCss) { _colorCss = boardDoc.createElement("style"); _colorCss.id = "kanban-color-vars"; boardDoc.head.appendChild(_colorCss); }
   (_colorCss as HTMLStyleElement).textContent = buildColorCSS(config);
 
-  // Static styles — updated only on board build
+  // Static styles — updated only on board build.
+  //
+  // Expanded-card column width (wide mode only): a column holding an open
+  // card's <details> switches from the normal "0 1 --kb-col-w" (see
+  // updateColumnChrome) to a basis of expandedColumnWidthMultiplier x the
+  // normal width, can't shrink below that, and grows into whatever room the
+  // other columns leave free, so empty space right of the board is filled
+  // too. The other columns shrink toward min-width to make room before the
+  // board starts scrolling horizontally. max-width:max-content caps all of
+  // that at the width where none of the column's text wraps any more (the
+  // normal width stays the floor, so expanding never narrows a column).
+  // Being a :has() rule, it follows every way a card opens or closes
+  // (click, Escape, drag start, re-render, pane resize) with no JS
+  // bookkeeping. Cards hidden by the filter/family isolation (inline
+  // display:none, see applyFilterInner) neither count as open nor add
+  // their text to max-content.
+  const openCardSel = `.kanban-card:not([style*="display: none"]) details[open]`;
   let _css = boardDoc.getElementById("kanban-board-styles");
   if (!_css) { _css = boardDoc.createElement("style"); _css.id = "kanban-board-styles"; boardDoc.head.appendChild(_css); }
   (_css as HTMLStyleElement).textContent = `
@@ -6225,6 +6280,7 @@ export async function buildBoard(
       .kanban-card.kh-self{outline:4px solid var(--kb-family-self)!important;background:color-mix(in srgb,var(--kb-family-self) 20%,var(--kb-card-bg))!important;}
       .kanban-card.kh-parent{outline:4px solid var(--kb-family-parent)!important;background:color-mix(in srgb,var(--kb-family-parent) 20%,var(--kb-card-bg))!important;}
       .kanban-card.kh-sibling{outline:4px solid var(--kb-family-sibling)!important;background:color-mix(in srgb,var(--kb-family-sibling) 20%,var(--kb-card-bg))!important;}
+      #kanban-wrapper[data-narrow="0"] #kanban-scroll>[data-col-container]:has(${openCardSel}){flex:1 0 calc(${config.expandedColumnWidthMultiplier} * var(--kb-col-w))!important;min-width:var(--kb-col-w)!important;max-width:max-content!important;}
       @media(max-width:700px){
         #kanban-scroll{flex-direction:column;overflow-x:hidden;}
         #kanban-scroll>div{flex:none!important;width:calc(100% - 16px)!important;max-width:none!important;margin:0 8px 16px!important;}
@@ -6267,7 +6323,6 @@ export async function buildBoard(
                cursor:pointer;font-size:.9em;white-space:nowrap;">Clear</button>`;
     wrapper.insertBefore(searchBar, wrapper.firstChild);
   }
-  const searchBar = wrapper.querySelector<HTMLElement>("#kb-search-bar")!;
 
   const isNarrow = isNarrowLayout(
     wrapper.clientWidth > 0 ? wrapper.clientWidth : window.innerWidth
@@ -6282,25 +6337,19 @@ export async function buildBoard(
   let activeNorm = (savedActiveCol && allNorms.includes(savedActiveCol)) ? savedActiveCol : config.normStart;
   if (!allNorms.includes(activeNorm)) activeNorm = allNorms[0];
 
+  // Normal (unexpanded) wide-mode column width: what flex:1 between
+  // min-width and max-width would give each of the N columns. "100%" is
+  // resolved where the variable is used, against #kanban-scroll's width
+  // (a column's flex-basis and min-width).
+  const colCount = Math.max(1, allNorms.length);
+  wrapper.style.setProperty(
+    "--kb-col-w",
+    `clamp(${config.columnMinWidth}px, calc(100% / ${colCount}), ${config.columnMaxWidth}px)`
+  );
+
   reconcileColumns(scroll, columns, allNorms, activeNorm, isNarrow, config, vaultName, boardDoc);
 
-  // #kb-search-bar has no width of its own, so it defaults to the full pane
-  // width — matching #kanban-scroll's box, not the columns actually painted
-  // inside it. Columns stop growing at columnMaxWidth each, so once
-  // N*columnMaxWidth falls short of the pane, the search bar visibly
-  // overruns the board. Cap it to the columns' real rendered width (never
-  // wider than the available space, so an overflowing/scrolling board isn't
-  // affected). Narrow mode already renders the active column near full
-  // width, so it's left unconstrained there.
-  if (isNarrow) {
-    searchBar.style.maxWidth = "";
-  } else {
-    const boardContentWidth = Array.from(
-      scroll.querySelectorAll<HTMLElement>(":scope > [data-col-container]")
-    ).reduce((sum, el) => sum + el.offsetWidth, 0);
-    const available = wrapper.clientWidth || window.innerWidth;
-    searchBar.style.maxWidth = boardContentWidth > 0 ? `${Math.min(boardContentWidth, available)}px` : "";
-  }
+  syncSearchBarWidth(wrapper);
 
   let statusEl = wrapper.querySelector<HTMLElement>("#kanban-status");
   if (!statusEl) {
@@ -8014,8 +8063,19 @@ export function attachListeners(
   boardEl.addEventListener("touchend", onTouchEnd as unknown as EventListener, { passive: false });
   boardEl.addEventListener("touchcancel", clearTouch, { passive: true });
 
+  // Keeps #kb-search-bar as wide as the columns (see syncSearchBarWidth)
+  // while they change width without a re-render: a card expanding or
+  // collapsing, a filter hiding an open card, a pane resize. The board's own
+  // window's ResizeObserver, not the main window's (see refreshSoon above).
+  const BoardResizeObserver = (boardEl.win as unknown as typeof globalThis).ResizeObserver;
+  const columnResizeObserver = new BoardResizeObserver(() => syncSearchBarWidth(boardEl));
+  boardEl.querySelectorAll<HTMLElement>("#kanban-scroll > [data-col-container]").forEach((col) => {
+    columnResizeObserver.observe(col);
+  });
+
   return () => {
     if (familyIsolateTimer) clearTimeout(familyIsolateTimer);
+    columnResizeObserver.disconnect();
     boardEl.removeEventListener("click", onObsidianLinkClick, true);
     boardEl.removeEventListener("mousedown", onMouseDown);
     boardEl.removeEventListener("mousedown", onMidMouseDown);

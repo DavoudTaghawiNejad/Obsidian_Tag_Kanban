@@ -88,6 +88,7 @@ function buildConfig(settings) {
   const colorTextContrastThreshold = clamp(settings.textContrastThreshold ?? 45, 0, 108);
   const columnMinWidth = clamp(settings.columnMinWidth ?? 180, 100, 400);
   const columnMaxWidth = clamp(settings.columnMaxWidth ?? 260, columnMinWidth, 600);
+  const expandedColumnWidthMultiplier = clamp(settings.expandedColumnWidthMultiplier ?? 3, 1, 5);
   const boldL = clamp(textL + (settings.boldLightnessDelta ?? 0), 0, 100);
   const italicStarL = clamp(textL + (settings.italicStarLightnessDelta ?? 0), 0, 100);
   const italicUnderscoreL = clamp(textL + (settings.italicUnderscoreLightnessDelta ?? 0), 0, 100);
@@ -135,6 +136,7 @@ function buildConfig(settings) {
     columnTitleShadowLength: clamp(settings.columnTitleShadowLength ?? 2, 0, 10),
     columnMinWidth,
     columnMaxWidth,
+    expandedColumnWidthMultiplier,
     colorLink: textHex(settings.hueLink),
     colorDate: textHex(settings.hueDate) || "#7ab8e8",
     colorBold: textHueHex(settings.hueBold, boldL),
@@ -3698,7 +3700,7 @@ function createCardHTML(item, isMulti, currentNorm, config, vaultName) {
   const sourceIcon = `<a href="${href}" class="kb-source-icon" title="Open source document" style="flex-shrink:0;display:inline-flex;color:${textColor};">${SOURCE_DOC_ICON}</a>`;
   const parentEntry = item.parentRef || null;
   const badge = parentEntry ? `<div class="kb-parent-row" data-parent-file="${item.filePath}" data-parent-line="${parentEntry.item.line}" style="margin-top:8px;font-size:.8em;color:${textColor};display:flex;align-items:center;gap:5px;">
-         <span class="kb-parent-link" title="Open parent card" style="cursor:pointer;color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${buildParentPreviewHTML(parentEntry.item.text, config, vaultName)}</span>
+         <span class="kb-parent-link" title="Open parent card" style="cursor:pointer;color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;contain:inline-size;">${buildParentPreviewHTML(parentEntry.item.text, config, vaultName)}</span>
          ${sourceIcon}
        </div>` : `<div style="margin-top:8px;font-size:.8em;color:${textColor};display:flex;align-items:center;gap:5px;">
          <span>from: <a href="${href}" style="color:var(--kb-link);text-decoration:none;">${src}</a></span>
@@ -4051,7 +4053,7 @@ function buildColumnShell(scroll, norm, col, doc) {
   return { colDiv, zone };
 }
 function updateColumnChrome(colDiv, norm, col, config, isNarrow, activeNorm, doc) {
-  const colStyle = isNarrow ? `width:calc(100% - 16px);margin:0 8px 20px;padding:10px;` : `flex:1;min-width:${config.columnMinWidth}px;max-width:${config.columnMaxWidth}px;padding:10px 0 10px 0;margin:0;display:flex;flex-direction:column;`;
+  const colStyle = isNarrow ? `width:calc(100% - 16px);margin:0 8px 20px;padding:10px;` : `flex:0 1 var(--kb-col-w);min-width:${config.columnMinWidth}px;max-width:${config.columnMaxWidth}px;padding:10px 0 10px 0;margin:0;display:flex;flex-direction:column;`;
   colDiv.style.cssText = colStyle + (isNarrow ? `display:${norm === activeNorm ? "block" : "none"};` : "");
   const colMax = config.columnMaxCards[norm] || 0;
   if (colMax > 0 && col.cards.length > colMax)
@@ -4161,6 +4163,19 @@ function reconcileColumns(scroll, columns, allNorms, activeNorm, isNarrow, confi
     reconcileZoneCards(zone, col.cards, norm, config, vaultName, doc);
   }
 }
+function syncSearchBarWidth(wrapper) {
+  const searchBar = wrapper.querySelector("#kb-search-bar");
+  if (!searchBar)
+    return;
+  if (wrapper.dataset.narrow === "1") {
+    searchBar.style.maxWidth = "";
+    return;
+  }
+  const boardContentWidth = Array.from(
+    wrapper.querySelectorAll("#kanban-scroll > [data-col-container]")
+  ).reduce((sum, el) => sum + el.getBoundingClientRect().width, 0);
+  searchBar.style.maxWidth = boardContentWidth > 0 ? `${boardContentWidth}px` : "";
+}
 async function buildBoard(app, containerEl, config, savedActiveCol) {
   _dialogDoc = containerEl.ownerDocument;
   const vaultName = app.vault.getName();
@@ -4266,6 +4281,7 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
     boardDoc.head.appendChild(_colorCss);
   }
   _colorCss.textContent = buildColorCSS(config);
+  const openCardSel = `.kanban-card:not([style*="display: none"]) details[open]`;
   let _css = boardDoc.getElementById("kanban-board-styles");
   if (!_css) {
     _css = boardDoc.createElement("style");
@@ -4280,6 +4296,7 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
       .kanban-card.kh-self{outline:4px solid var(--kb-family-self)!important;background:color-mix(in srgb,var(--kb-family-self) 20%,var(--kb-card-bg))!important;}
       .kanban-card.kh-parent{outline:4px solid var(--kb-family-parent)!important;background:color-mix(in srgb,var(--kb-family-parent) 20%,var(--kb-card-bg))!important;}
       .kanban-card.kh-sibling{outline:4px solid var(--kb-family-sibling)!important;background:color-mix(in srgb,var(--kb-family-sibling) 20%,var(--kb-card-bg))!important;}
+      #kanban-wrapper[data-narrow="0"] #kanban-scroll>[data-col-container]:has(${openCardSel}){flex:1 0 calc(${config.expandedColumnWidthMultiplier} * var(--kb-col-w))!important;min-width:var(--kb-col-w)!important;max-width:max-content!important;}
       @media(max-width:700px){
         #kanban-scroll{flex-direction:column;overflow-x:hidden;}
         #kanban-scroll>div{flex:none!important;width:calc(100% - 16px)!important;max-width:none!important;margin:0 8px 16px!important;}
@@ -4298,10 +4315,10 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
     scroll = wrapper.querySelector("#kanban-scroll");
   }
   if (!wrapper.querySelector("#kb-search-bar")) {
-    const searchBar2 = boardDoc.createElement("div");
-    searchBar2.id = "kb-search-bar";
-    searchBar2.style.cssText = "display:flex;gap:8px;align-items:center;padding:10px 6px 0;box-sizing:border-box;";
-    searchBar2.innerHTML = `
+    const searchBar = boardDoc.createElement("div");
+    searchBar.id = "kb-search-bar";
+    searchBar.style.cssText = "display:flex;gap:8px;align-items:center;padding:10px 6px 0;box-sizing:border-box;";
+    searchBar.innerHTML = `
       <input id="kb-search-input" type="text" placeholder="Filter cards\u2026 (supports * and ?)"
         style="flex:1;padding:7px 10px;border:1px solid var(--background-modifier-border);
                border-radius:6px;background:var(--background-primary);color:var(--kb-text);
@@ -4310,9 +4327,8 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
         style="padding:7px 14px;border:1px solid var(--background-modifier-border);
                border-radius:6px;background:var(--background-secondary);color:var(--kb-text);
                cursor:pointer;font-size:.9em;white-space:nowrap;">Clear</button>`;
-    wrapper.insertBefore(searchBar2, wrapper.firstChild);
+    wrapper.insertBefore(searchBar, wrapper.firstChild);
   }
-  const searchBar = wrapper.querySelector("#kb-search-bar");
   const isNarrow = isNarrowLayout(
     wrapper.clientWidth > 0 ? wrapper.clientWidth : window.innerWidth
   );
@@ -4323,16 +4339,13 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
   let activeNorm = savedActiveCol && allNorms.includes(savedActiveCol) ? savedActiveCol : config.normStart;
   if (!allNorms.includes(activeNorm))
     activeNorm = allNorms[0];
+  const colCount = Math.max(1, allNorms.length);
+  wrapper.style.setProperty(
+    "--kb-col-w",
+    `clamp(${config.columnMinWidth}px, calc(100% / ${colCount}), ${config.columnMaxWidth}px)`
+  );
   reconcileColumns(scroll, columns, allNorms, activeNorm, isNarrow, config, vaultName, boardDoc);
-  if (isNarrow) {
-    searchBar.style.maxWidth = "";
-  } else {
-    const boardContentWidth = Array.from(
-      scroll.querySelectorAll(":scope > [data-col-container]")
-    ).reduce((sum, el) => sum + el.offsetWidth, 0);
-    const available = wrapper.clientWidth || window.innerWidth;
-    searchBar.style.maxWidth = boardContentWidth > 0 ? `${Math.min(boardContentWidth, available)}px` : "";
-  }
+  syncSearchBarWidth(wrapper);
   let statusEl = wrapper.querySelector("#kanban-status");
   if (!statusEl) {
     statusEl = wrapper.createEl("p", {
@@ -5802,9 +5815,15 @@ function attachListeners(boardEl, config, app, refresh) {
   boardEl.addEventListener("touchmove", onTouchMove, { passive: false });
   boardEl.addEventListener("touchend", onTouchEnd, { passive: false });
   boardEl.addEventListener("touchcancel", clearTouch, { passive: true });
+  const BoardResizeObserver = boardEl.win.ResizeObserver;
+  const columnResizeObserver = new BoardResizeObserver(() => syncSearchBarWidth(boardEl));
+  boardEl.querySelectorAll("#kanban-scroll > [data-col-container]").forEach((col) => {
+    columnResizeObserver.observe(col);
+  });
   return () => {
     if (familyIsolateTimer)
       clearTimeout(familyIsolateTimer);
+    columnResizeObserver.disconnect();
     boardEl.removeEventListener("click", onObsidianLinkClick, true);
     boardEl.removeEventListener("mousedown", onMouseDown);
     boardEl.removeEventListener("mousedown", onMidMouseDown);
@@ -7283,6 +7302,7 @@ var DEFAULT_SETTINGS = {
   keepLastExpandedMinutes: 5,
   columnMinWidth: 180,
   columnMaxWidth: 260,
+  expandedColumnWidthMultiplier: 3,
   ...DEFAULT_COLORS,
   columnMaxCards: [],
   fontDate: "",
@@ -7825,7 +7845,7 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
       });
       containerEl.createEl("h4", { text: "Column width" });
       containerEl.createEl("p", {
-        text: "Minimum and maximum width (px) each column flexes between on desktop. Narrow/mobile layout always uses full width regardless of these values.",
+        text: "Minimum and maximum width (px) each column flexes between on desktop, and how far a column widens while one of its cards is expanded. Narrow/mobile layout always uses full width regardless of these values.",
         attr: { style: "color:var(--text-muted);font-size:.85em;margin-top:-6px;" }
       });
       new import_obsidian4.Setting(containerEl).setName("Minimum column width").setDesc("Columns never shrink narrower than this, in pixels.").addText((text) => {
@@ -7845,6 +7865,20 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
         text.setValue(String(this.plugin.settings.columnMaxWidth)).onChange(async (value) => {
           const n = parseInt(value.trim(), 10);
           this.plugin.settings.columnMaxWidth = Number.isFinite(n) && n >= 100 ? n : DEFAULT_SETTINGS.columnMaxWidth;
+          await this.plugin.saveSettings();
+        });
+      });
+      new import_obsidian4.Setting(containerEl).setName("Expanded column width").setDesc(
+        "While a card is expanded, its column widens to this multiple of the normal column width (1\u20135), ignoring the maximum above. If the board leaves empty space on its right, the column also grows to fill that space. Either way it stops at the width where none of the column's text wraps any more. 1 means it only fills the empty space."
+      ).addText((text) => {
+        text.inputEl.type = "number";
+        text.inputEl.min = "1";
+        text.inputEl.max = "5";
+        text.inputEl.step = "0.25";
+        text.inputEl.style.width = "5em";
+        text.setValue(String(this.plugin.settings.expandedColumnWidthMultiplier)).onChange(async (value) => {
+          const n = parseFloat(value.trim());
+          this.plugin.settings.expandedColumnWidthMultiplier = Number.isFinite(n) ? Math.min(5, Math.max(1, n)) : DEFAULT_SETTINGS.expandedColumnWidthMultiplier;
           await this.plugin.saveSettings();
         });
       });
