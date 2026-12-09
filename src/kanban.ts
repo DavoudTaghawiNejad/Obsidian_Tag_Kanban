@@ -2016,6 +2016,24 @@ async function ensureParentFolder(app: App, path: string): Promise<void> {
   }
 }
 
+// Top-level cards in a document that addNewItem offers as a parent for a
+// newly added card: open (unchecked, not in Done) list-line cards that are
+// already the root of a task tree — at least one live (not deleted/archived)
+// subtask — or that sit in a Project column. Tagged headings are skipped:
+// a tab-indented line below a heading wouldn't read as its subtask.
+function findParentCandidates(lines: string[], filePath: string, config: KanbanConfig): any[] {
+  return parseFileEntries(lines, filePath, config).filter((e) => {
+    if (e.hierarchy_level !== 0) return false;
+    const raw = lines[e.item.line - 1] ?? "";
+    if (!/^\s*[-*+]\s/.test(raw)) return false;
+    if (parseTaskLine(raw).checked) return false;
+    const norms: string[] = e.item.tags.map(normalizeTag);
+    if (norms.includes(config.normDone)) return false;
+    return e.item.subs.some((s: any) => !isDeletedItem(s) && !isArchivedItem(s))
+      || norms.some((t) => config.normProject.includes(t));
+  });
+}
+
 async function addNewItem(
   app: App,
   columnTag: string,
@@ -2031,7 +2049,6 @@ async function addNewItem(
     if (!userText?.trim()) return false;
 
     let cardText = userText.trim();
-    const noteLines = formatNoteLines("", notesText);
 
     // Task goes into the chosen (or newly created) doc; a [[link]] is added
     // to the master doc only when the target is both new and a deliberate
@@ -2069,12 +2086,59 @@ async function addNewItem(
       }
     }
     if (uncounted) newLine += " %% @uncounted %%";
+
+    // Adding into an existing, deliberately chosen document that already
+    // holds task trees/project cards: let the user file the new task under
+    // one of them instead of as yet another top-level card. The column's
+    // default document is exempt — it accumulates unrelated cards, so a
+    // prompt there would fire on nearly every add.
+    const isCustomTarget = docTitle.toLowerCase() !== sanitizeDocTitle(defaultDocName).toLowerCase();
+    let chosen: { line: number; text: string } | null = null;
+    if (!wasNew && isCustomTarget) {
+      const before = (await app.vault.read(projFile)).split("\n");
+      const candidates = findParentCandidates(before, projFile.path, config);
+      if (candidates.length) {
+        const choice = await showParentChoiceDialog(
+          app,
+          projFile.basename,
+          parseTaskLine(newLine).text,
+          candidates.map((e) => ({
+            text: parseTaskLine(before[e.item.line - 1]).text,
+            tag: e.item.tags.find((t: string) => matchesKanbanTag(t, config.normKanban)) ?? "",
+          }))
+        );
+        if (choice === null) return false;
+        if (choice !== "new") chosen = { line: candidates[choice].item.line, text: candidates[choice].item.text };
+      }
+    }
+
     const projLines = (await app.vault.read(projFile)).split("\n");
-    const insertAt = afterLeadingHeading(projLines, afterFrontMatter(projLines));
-    projLines.splice(insertAt, 0, newLine, ...noteLines);
+    let insertAt: number;
+    let indent = "";
+    let parentLabel = "";
+    if (chosen) {
+      // Re-located in a fresh read: the file may have changed while the
+      // dialog was open, shifting (or removing) the chosen card.
+      const current = findParentCandidates(projLines, projFile.path, config);
+      const parent =
+        current.find((e) => e.item.line === chosen!.line && e.item.text === chosen!.text) ??
+        current.find((e) => e.item.text === chosen!.text);
+      if (!parent) {
+        new Notice(`The chosen parent card is no longer in ${projFile.path}; "${userText}" was not added.`);
+        return false;
+      }
+      const parentRaw = projLines[parent.item.line - 1];
+      indent = (parentRaw.match(/^(\s*)/) ?? ["", ""])[1] + "\t";
+      // After the parent's last descendant — the same spot the board's own
+      // "add subtask" button uses (data-last-sub-line).
+      insertAt = maxSubLine(parent.item.subs) || parent.item.line;
+      parentLabel = parseTaskLine(parentRaw).text;
+    } else {
+      insertAt = afterLeadingHeading(projLines, afterFrontMatter(projLines));
+    }
+    projLines.splice(insertAt, 0, indent + newLine, ...formatNoteLines(indent, notesText));
     await vaultModify(app, projFile, projLines.join("\n"));
 
-    const isCustomTarget = docTitle.toLowerCase() !== sanitizeDocTitle(defaultDocName).toLowerCase();
     const masterDocName = config.projectsDocument.trim();
     if (wasNew && isCustomTarget && masterDocName) {
       const masterPath = masterDocName.endsWith(".md") ? masterDocName : `${masterDocName}.md`;
@@ -2087,7 +2151,9 @@ async function addNewItem(
       await vaultModify(app, masterFile, masterLines.join("\n"));
     }
 
-    new Notice(`Added "${userText}" to ${projFile.path}.`);
+    new Notice(parentLabel
+      ? `Added "${userText}" under "${parentLabel}" in ${projFile.path}.`
+      : `Added "${userText}" to ${projFile.path}.`);
     return true;
   } catch (e: any) {
     console.error("addNewItem failed:", e);
@@ -3286,6 +3352,15 @@ function buttonHtml(label: string, accent: boolean) {
   return `<button style="padding:8px 16px;background:${bg};color:${color};border:none;border-radius:4px;cursor:pointer;">${label}</button>`;
 }
 
+// buttonHtml's look for a full-width button in a vertical stack. height:auto
+// and white-space:normal let a long label (a card title) wrap onto several
+// lines instead of being clipped by Obsidian's fixed button height.
+function stackedButtonStyle(accent: boolean): string {
+  const bg = accent ? "var(--kb-dialog-text, var(--text-normal))" : "var(--background-modifier-border)";
+  const color = accent ? "#fff" : "var(--text-normal)";
+  return `display:block;width:100%;height:auto;padding:8px 12px;text-align:left;white-space:normal;line-height:1.35;background:${bg};color:${color};border:none;border-radius:4px;cursor:pointer;`;
+}
+
 function afterFrontMatter(lines: string[]): number {
   if (lines[0]?.trim() === "---") {
     for (let i = 1; i < lines.length; i++) {
@@ -3341,6 +3416,69 @@ function showDeleteChoiceDialog(app: App): Promise<"mark" | "remove" | null> {
     removeBtn.onclick = () => { close(); resolve("remove"); };
     cancelBtn.onclick = () => { close(); resolve(null); };
     setEscapeHandler(() => { close(); resolve(null); });
+  });
+}
+
+// Asked by addNewItem when the target document already holds task trees or
+// project cards: resolves the index of the card to nest the new task under,
+// "new" to keep it a top-level card (the bottom button, focused so a bare
+// Enter keeps the old behavior), or null when cancelled. Card titles are
+// user text, so every label is set via textContent, never innerHTML.
+function showParentChoiceDialog(
+  app: App,
+  docLabel: string,
+  taskText: string,
+  candidates: { text: string; tag: string }[]
+): Promise<number | "new" | null> {
+  return new Promise((resolve) => {
+    const { dialog, close, setEscapeHandler } = makeOverlay("kanban-parent-choice-dialog", app);
+    const doc = dialog.ownerDocument;
+    const finish = (v: number | "new" | null) => { close(); resolve(v); };
+
+    const heading = doc.createElement("h3");
+    heading.style.cssText = "margin:0 0 12px;font-size:1.1em;";
+    heading.textContent = `Add "${taskText}" to ${docLabel}`;
+    dialog.appendChild(heading);
+
+    const stack = doc.createElement("div");
+    stack.style.cssText = "display:flex;flex-direction:column;gap:8px;text-align:left;";
+    dialog.appendChild(stack);
+
+    const label = doc.createElement("div");
+    label.style.cssText = "color:var(--text-muted);font-size:.85em;";
+    label.textContent = "Add it as a subtask of:";
+    stack.appendChild(label);
+
+    candidates.forEach((c, i) => {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.style.cssText = stackedButtonStyle(false);
+      btn.textContent = c.text || "(untitled card)";
+      if (c.tag) {
+        const tagEl = doc.createElement("span");
+        tagEl.style.cssText = "color:var(--text-muted);font-size:.85em;margin-left:6px;";
+        tagEl.textContent = c.tag;
+        btn.appendChild(tagEl);
+      }
+      btn.onclick = () => finish(i);
+      stack.appendChild(btn);
+    });
+
+    const keepBtn = doc.createElement("button");
+    keepBtn.type = "button";
+    keepBtn.style.cssText = stackedButtonStyle(true) + "margin-top:6px;";
+    keepBtn.textContent = "Keep as a top-level card";
+    keepBtn.onclick = () => finish("new");
+    stack.appendChild(keepBtn);
+
+    const actions = doc.createElement("div");
+    actions.style.cssText = "margin-top:14px;display:flex;justify-content:center;";
+    actions.innerHTML = buttonHtml("Cancel", false);
+    actions.querySelector("button")!.onclick = () => finish(null);
+    dialog.appendChild(actions);
+
+    setEscapeHandler(() => finish(null));
+    keepBtn.focus();
   });
 }
 
