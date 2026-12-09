@@ -1464,6 +1464,11 @@ async function getCachedFileLines(app: App, filePath: string): Promise<string[]>
   if (!tFile) return [];
   const cached = fileLineCache.get(filePath);
   if (cached && cached.mtime === tFile.stat.mtime) return cached.lines;
+  // Capture generation and mtime BEFORE the async read: a write (and its
+  // invalidation) landing while we're suspended below must not be overwritten
+  // by this read's pre-write content tagged with a post-write mtime.
+  const gen = getGeneration(filePath);
+  const mtimeBefore = tFile.stat.mtime;
   let raw: string;
   try {
     raw = await app.vault.read(tFile);
@@ -1472,16 +1477,32 @@ async function getCachedFileLines(app: App, filePath: string): Promise<string[]>
   }
   if (!raw || typeof raw !== "string") return [];
   const lines = raw.split("\n");
-  fileLineCache.set(filePath, { mtime: tFile.stat.mtime, lines });
+  if (getGeneration(filePath) === gen) {
+    fileLineCache.set(filePath, { mtime: mtimeBefore, lines });
+  }
   return lines;
 }
 
+// Per-file invalidation counter (plus a global epoch for whole-cache clears),
+// so an in-flight cache fill can detect that the file changed under it.
+const fileGeneration = new Map<string, number>();
+let globalEpoch = 0;
+function getGeneration(path: string): string {
+  return `${globalEpoch}:${fileGeneration.get(path) ?? 0}`;
+}
+function bumpGeneration(path: string): void {
+  fileGeneration.set(path, (fileGeneration.get(path) ?? 0) + 1);
+}
+
 export function invalidateCachedFile(path: string): void {
+  bumpGeneration(path);
   fileLineCache.delete(path);
   fileEntryCache.delete(path);
 }
 
 export function renameCachedFile(oldPath: string, newPath: string): void {
+  bumpGeneration(oldPath);
+  bumpGeneration(newPath);
   const lines = fileLineCache.get(oldPath);
   const entries = fileEntryCache.get(oldPath);
   fileLineCache.delete(oldPath);
@@ -2455,13 +2476,13 @@ async function promoteSubToChild(
     ) {
       showRecurrentTriggerDialog(app, async (trigger) => {
         await finish(trigger);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refresh();
       }, extractTriggerAnnotations(parsed.text, config.normRecurrent), extractRepeatSpec(parsed.text));
       return true;
     }
 
     await finish(null);
-    requestAnimationFrame(() => setTimeout(refresh, 50));
+    refresh();
     return true;
   } catch (e: any) {
     console.error("promoteSubToChild failed:", e);
@@ -2780,12 +2801,15 @@ async function getCachedFileEntries(app: App, filePath: string, config: KanbanCo
   const signature = config.normKanban.join(",");
   if (signature !== cachedKanbanSignature) {
     fileEntryCache.clear();
+    globalEpoch++;
     cachedKanbanSignature = signature;
   }
   const tFile = app.vault.getAbstractFileByPath(filePath) as TFile | null;
   if (!tFile) return [];
   const cached = fileEntryCache.get(filePath);
   if (cached && cached.mtime === tFile.stat.mtime) return cached.entries;
+  const gen = getGeneration(filePath);
+  const mtimeBefore = tFile.stat.mtime;
   const lines = await getCachedFileLines(app, filePath);
   const entries = parseFileEntries(lines, filePath, config);
 
@@ -2800,7 +2824,9 @@ async function getCachedFileEntries(app: App, filePath: string, config: KanbanCo
     return parseFileEntries(normalizedLines, filePath, config);
   }
 
-  fileEntryCache.set(filePath, { mtime: tFile.stat.mtime, entries });
+  if (getGeneration(filePath) === gen) {
+    fileEntryCache.set(filePath, { mtime: mtimeBefore, entries });
+  }
   return entries;
 }
 
@@ -4418,7 +4444,7 @@ function wireSubtaskTree(
     input.addEventListener("input", autoResize);
     input.addEventListener("blur", () => finishEdit(true));
     input.addEventListener("dblclick", (ev) => ev.stopPropagation());
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    input.win.requestAnimationFrame(() => input.win.requestAnimationFrame(() => {
       autoResize();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
@@ -4493,7 +4519,7 @@ function wireSubtaskTree(
     input.addEventListener("input", autoResize);
     input.addEventListener("blur", finish);
     input.addEventListener("dblclick", (ev) => ev.stopPropagation());
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    input.win.requestAnimationFrame(() => input.win.requestAnimationFrame(() => {
       autoResize();
       input.focus();
     }));
@@ -6299,6 +6325,15 @@ export function attachListeners(
   refresh: () => void
 ): () => void {
   const ownerDoc = () => boardEl.ownerDocument;
+  // Post-write re-render. This module runs in Obsidian's main-window JS realm
+  // even when the board lives in a popout window, so a bare
+  // requestAnimationFrame/setTimeout belongs to the MAIN window — and Chromium
+  // suspends rAF outright while that window is minimized, fully covered, or on
+  // another Space. Scheduling the refresh through it left the board stale after
+  // every move/edit until something else (e.g. active-leaf-change) re-rendered.
+  // Schedule on the board's own window instead, with a plain timer: timers in
+  // a hidden window are only throttled, never suspended, unlike rAF.
+  const refreshSoon = () => { boardEl.win.setTimeout(refresh, 50); };
   let draggedCard: any = null;
   let currentInsertIndex = -1;
   // Isolation is deferred behind this timer (see onCardClick) so the first
@@ -6596,7 +6631,7 @@ export function attachListeners(
       // write above alone silently loses the race there, letting the search
       // bar creep back into view. Re-applying it once more after that layout
       // pass has run keeps it pinned on those views too.
-      requestAnimationFrame(() => { viewContent.scrollTop = prevScrollTop; });
+      viewContent.win.requestAnimationFrame(() => { viewContent.scrollTop = prevScrollTop; });
     }
   };
 
@@ -6699,11 +6734,11 @@ export function attachListeners(
       uncountedChildren,
       async (hex) => {
         await updateCardColor(app, filePath, lineNum, hex);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
       },
       async (newUncounted, newUncountedChildren) => {
         await setLineUncountedFlags(app, filePath, lineNum, { uncounted: newUncounted, uncountedChildren: newUncountedChildren });
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
       },
       // The whole session's pending reorders/reparents, already folded into
       // `finalTree` — applySubtaskTree re-derives the card's current line
@@ -6711,7 +6746,7 @@ export function attachListeners(
       // for why re-deriving beats trusting this dialog's open-time lines).
       async (finalTree) => {
         await applySubtaskTree(app, filePath, lineNum, { id: lineNum, raw: "", trailingRaw: [], children: finalTree }, config);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
       },
       async () => {
         const lastLine = parseInt(card.dataset.lastSubLine || `${lineNum}`, 10);
@@ -6719,14 +6754,14 @@ export function attachListeners(
           app, filePath, lineNum, lastLine, config,
           true, subs.length > 0, subs, card.dataset.isPromoted === "true"
         );
-        if (changed) requestAnimationFrame(() => setTimeout(refresh, 50));
+        if (changed) refreshSoon();
       },
       // Same immediate-save semantics as the board's own inline subtask
       // editor (onSubDblClick): commits right away, independent of this
       // dialog's Apply/Cancel gate for color/reorder.
       async (subLine, newText) => {
         await editCardText(app, filePath, subLine, newText);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
         try {
           const { lines } = await readFileLines(app, filePath);
           const rawLine = (lines[subLine - 1] || "").replace(/^\s+/, "");
@@ -6743,7 +6778,7 @@ export function attachListeners(
         const hasDependents = !!(node && siblingArr && isDependedOn(node, siblingArr, idx));
         const lastLine = maxSubLine(node?.subs || []) || subLine;
         const ok = await deleteCardOrSubtask(app, filePath, subLine, lastLine, config, false, false, [], false, hasDependents);
-        if (ok) requestAnimationFrame(() => setTimeout(refresh, 50));
+        if (ok) refreshSoon();
         return ok;
       }
     );
@@ -6831,7 +6866,7 @@ export function attachListeners(
       if (parentCol && wrapper && wrapper.dataset.activeCol !== parentCol) {
         wrapper.dataset.activeCol = parentCol;
         refresh();
-        requestAnimationFrame(() => setTimeout(jumpToParent, 50));
+        boardEl.win.requestAnimationFrame(() => boardEl.win.setTimeout(jumpToParent, 50));
         return;
       }
     }
@@ -6854,7 +6889,7 @@ export function attachListeners(
       const confirmed = await showConfirmDialog(app, `Create a project document for "${plainTitle}"?`);
       if (confirmed) {
         await moveCardToNewDoc(app, card.filePath, card.lineNum, plainTitle, targetTag, config);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
         currentInsertIndex = -1;
         return;
       }
@@ -6884,13 +6919,13 @@ export function attachListeners(
         showRecurrentTriggerDialog(app, async (trigger) => {
           await moveToColumn(app, card.filePath, card.lineNum, card.originalTags, targetTag, false, config, null, newCalc.digits, trigger, wasLater);
           await uncheckSubtasks(app, card.filePath, card.subs, config);
-          requestAnimationFrame(() => setTimeout(refresh, 50));
+          refreshSoon();
         }, [], extractRepeatSpec(lineTxt));
         return;
       }
       const ok = await moveToColumn(app, card.filePath, card.lineNum, card.originalTags, targetTag, false, config, null, newCalc.digits, null, wasLater);
       if (ok) await uncheckSubtasks(app, card.filePath, card.subs, config);
-      if (ok) requestAnimationFrame(() => setTimeout(refresh, 50));
+      if (ok) refreshSoon();
     } else if (targetNorm === config.normLater) {
       const { lines } = await readFileLines(app, card.filePath);
       const lineTxt = lines[card.lineNum - 1] || "";
@@ -6921,7 +6956,7 @@ export function attachListeners(
             null,
             dateStr === null
           );
-          requestAnimationFrame(() => setTimeout(refresh, 50));
+          refreshSoon();
         }
       );
     } else {
@@ -6946,7 +6981,7 @@ export function attachListeners(
       );
       if (ok) {
         if (openOnDone) pendingForceExpand.add(forceExpandKey(card.filePath, card.lineNum));
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
       }
     }
     currentInsertIndex = -1;
@@ -7006,7 +7041,7 @@ export function attachListeners(
 
     const doAdd = async (text: string) => {
       if (await addSubtaskToCard(app, filePath, afterLine, cardLine, text))
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
     };
 
     showSubtaskDialog(app, async (text) => {
@@ -7042,7 +7077,7 @@ export function attachListeners(
       icon.dataset.parentTag!,
       icon.dataset.parentDigits || "0",
       config,
-      refresh
+      refreshSoon
     );
   }
 
@@ -7082,7 +7117,7 @@ export function attachListeners(
     const defDate = toDateInputValue(existing && !isNaN(existing.getTime()) ? existing : getDefaultDate());
     showDateDialog("Change date", defDate, app, async (dateStr) => {
       await updateCardDate(app, card.dataset.file!, parseInt(card.dataset.line!, 10), dateStr);
-      requestAnimationFrame(() => setTimeout(refresh, 50));
+      refreshSoon();
     });
   }
 
@@ -7097,7 +7132,7 @@ export function attachListeners(
     const existing = extractTriggerAnnotations(rawText, config.normRecurrent);
     showRecurrentTriggerDialog(app, async (newTriggerStr) => {
       await updateCardTriggers(app, card.dataset.file!, parseInt(card.dataset.line!, 10), config.normRecurrent, newTriggerStr);
-      requestAnimationFrame(() => setTimeout(refresh, 50));
+      refreshSoon();
     }, existing, extractRepeatSpec(rawText));
   }
 
@@ -7200,12 +7235,12 @@ export function attachListeners(
           app, filePath, lineNum, lastLine, config,
           true, subs.length > 0, subs, card.dataset.isPromoted === "true"
         );
-        if (changed) requestAnimationFrame(() => setTimeout(refresh, 50));
+        if (changed) refreshSoon();
         else titleDiv.innerHTML = savedHTML;
       } else if (save && newText !== raw) {
         card.dataset.raw = newText;
         await editCardText(app, filePath, lineNum, newText);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
       } else {
         titleDiv.innerHTML = savedHTML;
       }
@@ -7220,7 +7255,7 @@ export function attachListeners(
     input.addEventListener("input", autoResize);
     input.addEventListener("blur", () => finishEdit(true));
     input.addEventListener("dblclick", (e) => e.stopPropagation());
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    input.win.requestAnimationFrame(() => input.win.requestAnimationFrame(() => {
       autoResize();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
@@ -7295,12 +7330,12 @@ export function attachListeners(
           app, filePath, lineNum, lastLine, config,
           false, false, [], false, hasDependents
         );
-        if (changed) requestAnimationFrame(() => setTimeout(refresh, 50));
+        if (changed) refreshSoon();
         else subRow.innerHTML = savedHTML;
       } else if (save && newText !== raw) {
         subRow.dataset.subRaw = newText;
         await editCardText(app, filePath, lineNum, newText);
-        requestAnimationFrame(() => setTimeout(refresh, 50));
+        refreshSoon();
       } else {
         subRow.innerHTML = savedHTML;
       }
@@ -7315,7 +7350,7 @@ export function attachListeners(
     input.addEventListener("input", autoResize);
     input.addEventListener("blur", () => finishEdit(true));
     input.addEventListener("dblclick", (e) => e.stopPropagation());
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    input.win.requestAnimationFrame(() => input.win.requestAnimationFrame(() => {
       autoResize();
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
@@ -7483,7 +7518,7 @@ export function attachListeners(
       const lineNum = parseInt(card.dataset.line!, 10);
       const lastLine = parseInt(card.dataset.lastSubLine || `${lineNum}`, 10);
       await deleteLineRange(app, filePath, lineNum, lastLine);
-      requestAnimationFrame(() => setTimeout(refresh, 50));
+      refreshSoon();
     });
     bottomRow.appendChild(deleteBtn);
 
@@ -7848,7 +7883,7 @@ export function attachListeners(
       const defDate = toDateInputValue(getDefaultDate());
       showDateDialog(title, defDate, app, async (dateStr, text, notes, docName, uncounted) => {
         if (text && await addNewItem(app, tag, text, dateStr, config, notes, docName, defaultDocName, uncounted))
-          requestAnimationFrame(() => setTimeout(refresh, 50));
+          refreshSoon();
       }, { withText: true, defaultDocName });
     } else if (config.normRecurrent && norm === config.normRecurrent) {
       showInputDialog(title, app, defaultDocName, (text: string, notes: string, docName: string, uncounted: boolean) => {
@@ -7861,13 +7896,13 @@ export function attachListeners(
           const recurrentPart = triggerStr ? ` @${config.normRecurrent} ${triggerStr}` : '';
           const annotated = `${text}${recurrentPart} %% @skip:${skipStr} %%`;
           if (await addNewItem(app, tag, annotated, null, config, notes, docName, defaultDocName, uncounted))
-            requestAnimationFrame(() => setTimeout(refresh, 50));
+            refreshSoon();
         });
       });
     } else {
       showInputDialog(title, app, defaultDocName, async (text: string, notes: string, docName: string, uncounted: boolean) => {
         if (await addNewItem(app, tag, text, null, config, notes, docName, defaultDocName, uncounted))
-          requestAnimationFrame(() => setTimeout(refresh, 50));
+          refreshSoon();
       });
     }
   }
@@ -7928,7 +7963,7 @@ export function attachListeners(
       if (count) parts.push(`Archived ${count} item${count === 1 ? "" : "s"}.`);
       if (opened) parts.push(`Opened ${opened} card${opened === 1 ? "" : "s"} with open subtasks.`);
       new Notice(parts.join(" "));
-      requestAnimationFrame(() => setTimeout(refresh, 50));
+      refreshSoon();
     }
   }
 
