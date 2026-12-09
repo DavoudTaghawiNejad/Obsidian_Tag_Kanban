@@ -1462,18 +1462,6 @@ async function addNewItem(app, columnTag, userText, dateStr, config, notesText =
     }
     projLines.splice(insertAt, 0, indent + newLine, ...formatNoteLines(indent, notesText));
     await vaultModify(app, projFile, projLines.join("\n"));
-    const masterDocName = config.projectsDocument.trim();
-    if (wasNew && isCustomTarget && masterDocName) {
-      const masterPath = masterDocName.endsWith(".md") ? masterDocName : `${masterDocName}.md`;
-      let masterFile = app.vault.getAbstractFileByPath(masterPath);
-      if (!masterFile) {
-        masterFile = await app.vault.create(masterPath, `# ${masterDocName}
-`);
-      }
-      const masterLines = (await app.vault.read(masterFile)).split("\n");
-      masterLines.splice(afterFrontMatter(masterLines), 0, `[[${projFile.basename}]]`);
-      await vaultModify(app, masterFile, masterLines.join("\n"));
-    }
     new import_obsidian.Notice(parentLabel ? `Added "${userText}" under "${parentLabel}" in ${projFile.path}.` : `Added "${userText}" to ${projFile.path}.`);
     return true;
   } catch (e) {
@@ -1512,18 +1500,6 @@ async function moveCardToNewDoc(app, filePath, lineNum, plainTitle, targetTag, c
   const movedDate = `${nd.getFullYear()}-${String(nd.getMonth() + 1).padStart(2, "0")}-${String(nd.getDate()).padStart(2, "0")}`;
   lines.splice(lineNum - 1, 1, `[[${safeTitle}]] (moved: ${movedDate})`);
   await writeFileLines(app, tFile, lines);
-  const masterDocName = config.projectsDocument.trim();
-  if (masterDocName) {
-    const masterPath = masterDocName.endsWith(".md") ? masterDocName : `${masterDocName}.md`;
-    let masterFile = app.vault.getAbstractFileByPath(masterPath);
-    if (!masterFile) {
-      masterFile = await app.vault.create(masterPath, `# ${masterDocName}
-`);
-    }
-    const masterLines = (await app.vault.read(masterFile)).split("\n");
-    masterLines.splice(afterFrontMatter(masterLines), 0, `[[${safeTitle}]]`);
-    await vaultModify(app, masterFile, masterLines.join("\n"));
-  }
   new import_obsidian.Notice(isNew ? `Created "${safeTitle}.md" and moved task.` : `Moved task to existing "${safeTitle}.md".`);
 }
 var ARCHIVE_CALLOUT_HEADER = "> [!note]- Archived";

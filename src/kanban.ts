@@ -2068,10 +2068,9 @@ async function addNewItem(
 
     let cardText = userText.trim();
 
-    // Task goes into the chosen (or newly created) doc; a [[link]] is added
-    // to the master doc only when the target is both new and a deliberate
-    // departure from the default monthly/column doc — that default doc isn't
-    // a "project" just because it happened to be created just now.
+    // Task goes into the chosen (or newly created) doc. Creating a doc here
+    // doesn't link it from the projects master document — a new note isn't a
+    // "project" just because a card was filed into it.
     const docTitle = sanitizeDocTitle(docName.trim() || cardText);
     const wantedPath = docPathFor(docTitle);
     let projFile = findExistingDoc(app, docTitle);
@@ -2149,18 +2148,6 @@ async function addNewItem(
     projLines.splice(insertAt, 0, indent + newLine, ...formatNoteLines(indent, notesText));
     await vaultModify(app, projFile, projLines.join("\n"));
 
-    const masterDocName = config.projectsDocument.trim();
-    if (wasNew && isCustomTarget && masterDocName) {
-      const masterPath = masterDocName.endsWith(".md") ? masterDocName : `${masterDocName}.md`;
-      let masterFile = app.vault.getAbstractFileByPath(masterPath) as TFile | null;
-      if (!masterFile) {
-        masterFile = await app.vault.create(masterPath, `# ${masterDocName}\n`);
-      }
-      const masterLines = (await app.vault.read(masterFile)).split("\n");
-      masterLines.splice(afterFrontMatter(masterLines), 0, `[[${projFile.basename}]]`);
-      await vaultModify(app, masterFile, masterLines.join("\n"));
-    }
-
     new Notice(parentLabel
       ? `Added "${userText}" under "${parentLabel}" in ${projFile.path}.`
       : `Added "${userText}" to ${projFile.path}.`);
@@ -2220,19 +2207,6 @@ async function moveCardToNewDoc(
   const movedDate = `${nd.getFullYear()}-${String(nd.getMonth()+1).padStart(2,"0")}-${String(nd.getDate()).padStart(2,"0")}`;
   lines.splice(lineNum - 1, 1, `[[${safeTitle}]] (moved: ${movedDate})`);
   await writeFileLines(app, tFile, lines);
-
-  // Add [[link]] to master document
-  const masterDocName = config.projectsDocument.trim();
-  if (masterDocName) {
-    const masterPath = masterDocName.endsWith(".md") ? masterDocName : `${masterDocName}.md`;
-    let masterFile = app.vault.getAbstractFileByPath(masterPath) as TFile | null;
-    if (!masterFile) {
-      masterFile = await app.vault.create(masterPath, `# ${masterDocName}\n`);
-    }
-    const masterLines = (await app.vault.read(masterFile)).split("\n");
-    masterLines.splice(afterFrontMatter(masterLines), 0, `[[${safeTitle}]]`);
-    await vaultModify(app, masterFile, masterLines.join("\n"));
-  }
 
   new Notice(isNew ? `Created "${safeTitle}.md" and moved task.` : `Moved task to existing "${safeTitle}.md".`);
 }
