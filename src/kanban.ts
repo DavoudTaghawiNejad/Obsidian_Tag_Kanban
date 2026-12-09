@@ -1816,6 +1816,8 @@ async function markLineDeleted(
     const { tFile, lines } = await readFileLines(app, filePath);
     if (lineNum < 1 || lineNum > lines.length) return false;
     const parsed = parseTaskLine(lines[lineNum - 1]);
+    // Taken before the column tags are stripped below (see isInMaybeSomeday).
+    if (isInMaybeSomeday(entryAtLine(lines, filePath, config, lineNum), config)) parsed.createdDate = todayStr();
     parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
     if (!parsed.tags.some(isDeletedTag)) {
       parsed.tags.push(DELETED_TAG);
@@ -1954,11 +1956,13 @@ async function moveToColumn(
       // Done work isn't "left open" any more (see LEFT OPEN).
       parsed.leftOpen = false;
       // A card landing in Done without a created date (e.g. dragged straight
-      // there from Recurrent/Maybe Someday, where it's deliberately kept
-      // undated) would otherwise sit with a Done tag and no @created stamp
-      // until the next board render's stampMissingCreatedDates backfill —
-      // stamp it immediately instead of leaving that gap.
-      if (!parsed.createdDate) parsed.createdDate = todayStr;
+      // there from Recurrent, where it's deliberately kept undated) would
+      // otherwise sit with a Done tag and no @created stamp until the next
+      // board render's stampMissingCreatedDates backfill — stamp it
+      // immediately instead of leaving that gap. One coming from Maybe
+      // Someday is stamped today even if it has an older date (see
+      // isInMaybeSomeday).
+      if (!parsed.createdDate || hasMaybeSomedayTag(originalTags, config)) parsed.createdDate = todayStr;
     } else if (!(config.normRecurrent && normalizeTag(targetTag) === config.normRecurrent)) {
       // A recurring card cycling back into its own Recurrent column keeps the
       // done date from the occurrence that just completed (dragged straight
@@ -2074,6 +2078,33 @@ function resetSubtreeForRecurrence(lines: string[], subs: any[], config: KanbanC
 // (`item.subs`) and its nearest card-bearing ancestor (`parentRef`).
 function entryAtLine(lines: string[], filePath: string, config: KanbanConfig, lineNum: number): any | null {
   return parseFileEntries(lines, filePath, config, (e) => e.item.line === lineNum)[0] ?? null;
+}
+
+// Today as "YYYY-MM-DD" in local time.
+function todayStr(): string {
+  const n = new Date();
+  return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+}
+
+function hasMaybeSomedayTag(tags: string[], config: KanbanConfig): boolean {
+  return tags.some((t) => config.normMaybeSomeday.includes(normalizeTag(t)));
+}
+
+// Whether a parse-tree entry (see entryAtLine) sits in a Maybe Someday
+// column: by its own column tag if it has one, otherwise by its nearest
+// card-bearing ancestor's (`parentRef`) — so a subtask moved onto its own
+// card in another column follows that column, not the Maybe card above it.
+//
+// A Maybe Someday task isn't open work while parked, so it has no
+// meaningful created date (stampMissingCreatedDates skips it). When one is
+// finished — checked, moved to Done — or deleted, its created date is set
+// to that same day, so statistics count it as opened when it was closed
+// rather than never, or whenever it was first written down.
+function isInMaybeSomeday(entry: any, config: KanbanConfig): boolean {
+  if (!entry || !config.normMaybeSomeday.length) return false;
+  const ownTags: string[] = entry.item.tags ?? [];
+  if (ownTags.some((t) => matchesKanbanTag(t, config.normKanban))) return hasMaybeSomedayTag(ownTags, config);
+  return !!entry.parentRef && hasMaybeSomedayTag(entry.parentRef.item.tags ?? [], config);
 }
 
 // Whether a promoted subtask (`lineText`) whose own column tag is being
@@ -4584,7 +4615,11 @@ function wireSubtaskTree(
   // just this edit) instead of the dialog's own Escape handler (which would
   // otherwise close/cancel the whole dialog) — see onRowDblClick below.
   setEscapeHandler: (fn: () => void) => void,
-  dialogEscapeDefault: () => void
+  dialogEscapeDefault: () => void,
+  // The dialog's card sits in a Maybe Someday column — the fallback for
+  // nodeInMaybe below when no node between a row and the card carries a
+  // column tag of its own.
+  cardInMaybe = false
 ): {
   sortOpenDone(): void;
   archiveDone(): { archived: number; blocked: number };
@@ -5027,6 +5062,17 @@ function wireSubtaskTree(
         const n = new Date();
         parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
         parsed.leftOpen = false; // checked work isn't "left open" any more (see LEFT OPEN)
+        // Same Maybe Someday rule as the board's checkbox (see
+        // isInMaybeSomeday): the nearest node with a column tag of its own
+        // decides — this row itself included — otherwise the card does.
+        const nodeInMaybe = (): boolean => {
+          for (let n: DialogNode | null = node; n && n !== root; n = findParentOf(root, n.id)) {
+            const tags = parseTaskLine(n.raw).tags;
+            if (tags.some((t) => matchesKanbanTag(t, config.normKanban))) return hasMaybeSomedayTag(tags, config);
+          }
+          return cardInMaybe;
+        };
+        if (nodeInMaybe()) parsed.createdDate = parsed.doneDate;
       } else {
         parsed.doneDate = null;
       }
@@ -5311,7 +5357,10 @@ function showCardColorDialog(
   // inside wireSubtaskTree, folded into `finalTree` like any other pending
   // change.
   onEditSubtask: (line: number, newText: string) => Promise<string | null>,
-  onDeleteSubtask: (line: number) => Promise<boolean>
+  onDeleteSubtask: (line: number) => Promise<boolean>,
+  // The card sits in a Maybe Someday column (see wireSubtaskTree's
+  // matching param).
+  cardInMaybe = false
 ) {
   const { dialog, close, setEscapeHandler } = makeOverlay("kanban-card-color-dialog", app);
   dialog.style.maxWidth = "720px"; // 1.5x the original 480px
@@ -5419,7 +5468,7 @@ function showCardColorDialog(
   const onTreeChange = (d: boolean) => { dirty = d; refreshDeleteVisibility(); };
 
   const treeCtl = subtaskColEl
-    ? wireSubtaskTree(app, subtaskColEl, titleRowEl, root, config, onEditSubtask, onDeleteSubtask, onTreeChange, setEscapeHandler, () => closeAndCleanup())
+    ? wireSubtaskTree(app, subtaskColEl, titleRowEl, root, config, onEditSubtask, onDeleteSubtask, onTreeChange, setEscapeHandler, () => closeAndCleanup(), cardInMaybe)
     : null;
   // Re-measure now that the column has actually been laid out — a reading
   // of scrollHeight/clientHeight always forces a synchronous layout, so
@@ -6186,7 +6235,8 @@ async function tagUntaggedRecurrentCards(app: App, paths: string[], config: Kanb
 // stamp with today" precedent. (c) A left-open marker (see LEFT OPEN) is
 // dropped from any checkbox line that is checked or carries the done tag —
 // done work isn't left open — whichever route checked it or moved it there,
-// hand-edits included.
+// hand-edits included. (d) A task checked off by hand while in Maybe Someday
+// gets today's created date (see isInMaybeSomeday).
 export async function moveCheckedCardsToDone(app: App, paths: string[], config: KanbanConfig): Promise<void> {
   if (!config.normDone) return;
   for (const filePath of paths) {
@@ -6212,16 +6262,23 @@ export async function moveCheckedCardsToDone(app: App, paths: string[], config: 
       }
       const hasOwnKanbanTag = parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban));
       if (hasOwnKanbanTag && !alreadyDone) {
+        const leavingMaybe = hasMaybeSomedayTag(parsed.tags, config);
         parsed.tags = parsed.tags.filter((t) => !matchesKanbanTag(t, config.normKanban));
         parsed.tags.push(config.doneColumn);
         // Stamped immediately rather than left for stampMissingCreatedDates —
         // same reasoning as moveToColumn's Done path: a card landing here
-        // undated (e.g. hand-edited straight out of Recurrent/Maybe Someday)
-        // shouldn't sit with a Done tag and no @created stamp even briefly.
-        if (!parsed.createdDate) {
-          const n = new Date();
-          parsed.createdDate = `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}-${String(n.getDate()).padStart(2,"0")}`;
-        }
+        // undated (e.g. hand-edited straight out of Recurrent) shouldn't sit
+        // with a Done tag and no @created stamp even briefly. One checked
+        // off in Maybe Someday is stamped today even if it has an older
+        // date (see isInMaybeSomeday).
+        if (!parsed.createdDate || leavingMaybe) parsed.createdDate = todayStr();
+        lineChanged = true;
+      } else if (!hasOwnKanbanTag && !parsed.doneDate &&
+                 isInMaybeSomeday(entryAtLine(lines, filePath, config, i + 1), config)) {
+        // A subtask checked off by hand in a Maybe Someday card — first seen
+        // checked now, since it has no done-date yet (the board's own
+        // checkboxes stamp one, and the created date, right away).
+        parsed.createdDate = todayStr();
         lineChanged = true;
       }
       if (!parsed.doneDate) {
@@ -6233,6 +6290,32 @@ export async function moveCheckedCardsToDone(app: App, paths: string[], config: 
         lines[i] = serializeTaskLine(parsed);
         changed = true;
       }
+    }
+    if (changed) await vaultModify(app, tFile, lines.join("\n"));
+  }
+}
+
+// A task deleted by typing "#deleted" into the document by hand carries no
+// "%% @deleted:YYYY-MM-DD %%" stamp (only the board's own delete, see
+// markLineDeleted, writes one), so statistics wouldn't count it as deleted
+// at all. Stamps today's deleted date onto every checkbox line tagged
+// #deleted without one — and, if it's in Maybe Someday, today's created date
+// too (see isInMaybeSomeday). Tags and checkbox are left exactly as typed.
+// Callout ("> ") lines don't parse as checkbox lines and are never touched.
+export async function stampHandDeletedLines(app: App, paths: string[], config: KanbanConfig): Promise<void> {
+  for (const filePath of paths) {
+    const tFile = app.vault.getAbstractFileByPath(filePath) as TFile | null;
+    if (!tFile) continue;
+    const lines = (await getCachedFileLines(app, filePath)).slice();
+    let changed = false;
+    for (let i = 0; i < lines.length; i++) {
+      const parsed = parseTaskLine(lines[i]);
+      if (parsed.checked === null || parsed.deletedDate || !parsed.tags.some(isDeletedTag)) continue;
+      const today = todayStr();
+      parsed.deletedDate = today;
+      if (isInMaybeSomeday(entryAtLine(lines, filePath, config, i + 1), config)) parsed.createdDate = today;
+      lines[i] = serializeTaskLine(parsed);
+      changed = true;
     }
     if (changed) await vaultModify(app, tFile, lines.join("\n"));
   }
@@ -6625,6 +6708,9 @@ export async function buildBoard(
 
   // Step A1: cards/sub-items checked off directly in the document → #done
   await moveCheckedCardsToDone(app, paths, config);
+
+  // Step A1a: "#deleted" typed by hand → stamp its deleted date
+  await stampHandDeletedLines(app, paths, config);
 
   // Step A1b: backfill "%% @created %%" onto any card/subtask found without one
   await stampMissingCreatedDates(app, paths, config);
@@ -7324,7 +7410,8 @@ export function attachListeners(
         const ok = await deleteCardOrSubtask(app, filePath, subLine, lastLine, config, false, false, [], false, hasDependents);
         if (ok) refreshSoon();
         return ok;
-      }
+      },
+      hasMaybeSomedayTag(JSON.parse(card.dataset.tags || "[]"), config)
     );
   }
 
@@ -7545,6 +7632,7 @@ export function attachListeners(
       const n = new Date();
       parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}-${String(n.getDate()).padStart(2,"0")}`;
       parsed.leftOpen = false; // checked work isn't "left open" any more (see LEFT OPEN)
+      if (isInMaybeSomeday(entryAtLine(lines, filePath, config, subLineNum), config)) parsed.createdDate = parsed.doneDate;
     } else {
       parsed.doneDate = null;
     }

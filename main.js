@@ -624,7 +624,7 @@ async function triggerDatedLaterSubs(app, subs, filePath, config, today) {
   }
   return changed;
 }
-async function triggerRecurrentSubs(app, subs, filePath, config, today, todayStr) {
+async function triggerRecurrentSubs(app, subs, filePath, config, today, todayStr2) {
   if (!subs || !subs.length)
     return false;
   let changed = false;
@@ -632,13 +632,13 @@ async function triggerRecurrentSubs(app, subs, filePath, config, today, todayStr
     if (!sub.tags.some((t) => config.normKanban.includes(normalizeTag(t)))) {
       const repeatDate = parseCardDate(sub.text);
       const fires = repeatDate ? repeatDate <= today : matchesTriggerAnnotations(extractTriggerAnnotations(sub.text, config.normRecurrent), today);
-      if (hasRecurrentAnnotation(sub.text, config.normRecurrent) && fires && extractSkipDate(sub.text) !== todayStr) {
-        await addTagAndSkipDate(app, filePath, sub.line, config.dueColumn, todayStr);
+      if (hasRecurrentAnnotation(sub.text, config.normRecurrent) && fires && extractSkipDate(sub.text) !== todayStr2) {
+        await addTagAndSkipDate(app, filePath, sub.line, config.dueColumn, todayStr2);
         changed = true;
       }
     }
     if (sub.subs?.length) {
-      if (await triggerRecurrentSubs(app, sub.subs, filePath, config, today, todayStr))
+      if (await triggerRecurrentSubs(app, sub.subs, filePath, config, today, todayStr2))
         changed = true;
     }
   }
@@ -1212,6 +1212,8 @@ async function markLineDeleted(app, filePath, lineNum, config) {
     if (lineNum < 1 || lineNum > lines.length)
       return false;
     const parsed = parseTaskLine(lines[lineNum - 1]);
+    if (isInMaybeSomeday(entryAtLine(lines, filePath, config, lineNum), config))
+      parsed.createdDate = todayStr();
     parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
     if (!parsed.tags.some(isDeletedTag)) {
       parsed.tags.push(DELETED_TAG);
@@ -1298,11 +1300,11 @@ async function moveToColumn(app, filePath, lineNum, originalTags, targetTag, isD
     }
     if (isDone) {
       const n2 = new Date();
-      const todayStr = `${n2.getFullYear()}-${String(n2.getMonth() + 1).padStart(2, "0")}-${String(n2.getDate()).padStart(2, "0")}`;
-      parsed.doneDate = todayStr;
+      const todayStr2 = `${n2.getFullYear()}-${String(n2.getMonth() + 1).padStart(2, "0")}-${String(n2.getDate()).padStart(2, "0")}`;
+      parsed.doneDate = todayStr2;
       parsed.leftOpen = false;
-      if (!parsed.createdDate)
-        parsed.createdDate = todayStr;
+      if (!parsed.createdDate || hasMaybeSomedayTag(originalTags, config))
+        parsed.createdDate = todayStr2;
     } else if (!(config.normRecurrent && normalizeTag(targetTag) === config.normRecurrent)) {
       parsed.doneDate = null;
     }
@@ -1378,6 +1380,21 @@ function resetSubtreeForRecurrence(lines, subs, config) {
 }
 function entryAtLine(lines, filePath, config, lineNum) {
   return parseFileEntries(lines, filePath, config, (e) => e.item.line === lineNum)[0] ?? null;
+}
+function todayStr() {
+  const n = new Date();
+  return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+}
+function hasMaybeSomedayTag(tags, config) {
+  return tags.some((t) => config.normMaybeSomeday.includes(normalizeTag(t)));
+}
+function isInMaybeSomeday(entry, config) {
+  if (!entry || !config.normMaybeSomeday.length)
+    return false;
+  const ownTags = entry.item.tags ?? [];
+  if (ownTags.some((t) => matchesKanbanTag(t, config.normKanban)))
+    return hasMaybeSomedayTag(ownTags, config);
+  return !!entry.parentRef && hasMaybeSomedayTag(entry.parentRef.item.tags ?? [], config);
 }
 function returnsUnderRecurringCard(lineText, parentRef, config) {
   if (!config.normRecurrent || !parentRef)
@@ -3096,7 +3113,7 @@ async function applySubtaskTree(app, filePath, cardLineNum, root, config) {
   }
   await writeFileLines(app, tFile, lines);
 }
-function wireSubtaskTree(app, containerEl, titleEl, root, config, onEditSubtask, onDeleteSubtask, onChange, setEscapeHandler, dialogEscapeDefault) {
+function wireSubtaskTree(app, containerEl, titleEl, root, config, onEditSubtask, onDeleteSubtask, onChange, setEscapeHandler, dialogEscapeDefault, cardInMaybe = false) {
   const doc = containerEl.ownerDocument;
   const DRAG_DELAY = 200, MOVE_THRESHOLD = 6;
   let dirty = false;
@@ -3388,6 +3405,16 @@ function wireSubtaskTree(app, containerEl, titleEl, root, config, onEditSubtask,
         const n = new Date();
         parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
         parsed.leftOpen = false;
+        const nodeInMaybe = () => {
+          for (let n2 = node; n2 && n2 !== root; n2 = findParentOf(root, n2.id)) {
+            const tags = parseTaskLine(n2.raw).tags;
+            if (tags.some((t) => matchesKanbanTag(t, config.normKanban)))
+              return hasMaybeSomedayTag(tags, config);
+          }
+          return cardInMaybe;
+        };
+        if (nodeInMaybe())
+          parsed.createdDate = parsed.doneDate;
       } else {
         parsed.doneDate = null;
       }
@@ -3641,7 +3668,7 @@ function wireSubtaskTree(app, containerEl, titleEl, root, config, onEditSubtask,
     }
   };
 }
-function showCardColorDialog(app, existingColor, title, cardLineNum, subtaskTree, config, existingUncounted, existingUncountedChildren, onApply, onSetUncountedFlags, onReorder, onDelete, onEditSubtask, onDeleteSubtask) {
+function showCardColorDialog(app, existingColor, title, cardLineNum, subtaskTree, config, existingUncounted, existingUncountedChildren, onApply, onSetUncountedFlags, onReorder, onDelete, onEditSubtask, onDeleteSubtask, cardInMaybe = false) {
   const { dialog, close, setEscapeHandler } = makeOverlay("kanban-card-color-dialog", app);
   dialog.style.maxWidth = "720px";
   const root = { id: cardLineNum, raw: "", trailingRaw: [], children: subtaskTree };
@@ -3705,7 +3732,7 @@ function showCardColorDialog(app, existingColor, title, cardLineNum, subtaskTree
     dirty = d;
     refreshDeleteVisibility();
   };
-  const treeCtl = subtaskColEl ? wireSubtaskTree(app, subtaskColEl, titleRowEl, root, config, onEditSubtask, onDeleteSubtask, onTreeChange, setEscapeHandler, () => closeAndCleanup()) : null;
+  const treeCtl = subtaskColEl ? wireSubtaskTree(app, subtaskColEl, titleRowEl, root, config, onEditSubtask, onDeleteSubtask, onTreeChange, setEscapeHandler, () => closeAndCleanup(), cardInMaybe) : null;
   treeCtl?.refreshClamping();
   subtaskAddTaskBtn?.addEventListener("click", () => treeCtl?.addNode(true));
   subtaskAddCommentBtn?.addEventListener("click", () => treeCtl?.addNode(false));
@@ -4223,12 +4250,14 @@ async function moveCheckedCardsToDone(app, paths, config) {
       }
       const hasOwnKanbanTag = parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban));
       if (hasOwnKanbanTag && !alreadyDone) {
+        const leavingMaybe = hasMaybeSomedayTag(parsed.tags, config);
         parsed.tags = parsed.tags.filter((t) => !matchesKanbanTag(t, config.normKanban));
         parsed.tags.push(config.doneColumn);
-        if (!parsed.createdDate) {
-          const n = new Date();
-          parsed.createdDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
-        }
+        if (!parsed.createdDate || leavingMaybe)
+          parsed.createdDate = todayStr();
+        lineChanged = true;
+      } else if (!hasOwnKanbanTag && !parsed.doneDate && isInMaybeSomeday(entryAtLine(lines, filePath, config, i + 1), config)) {
+        parsed.createdDate = todayStr();
         lineChanged = true;
       }
       if (!parsed.doneDate) {
@@ -4245,10 +4274,32 @@ async function moveCheckedCardsToDone(app, paths, config) {
       await vaultModify(app, tFile, lines.join("\n"));
   }
 }
+async function stampHandDeletedLines(app, paths, config) {
+  for (const filePath of paths) {
+    const tFile = app.vault.getAbstractFileByPath(filePath);
+    if (!tFile)
+      continue;
+    const lines = (await getCachedFileLines(app, filePath)).slice();
+    let changed = false;
+    for (let i = 0; i < lines.length; i++) {
+      const parsed = parseTaskLine(lines[i]);
+      if (parsed.checked === null || parsed.deletedDate || !parsed.tags.some(isDeletedTag))
+        continue;
+      const today = todayStr();
+      parsed.deletedDate = today;
+      if (isInMaybeSomeday(entryAtLine(lines, filePath, config, i + 1), config))
+        parsed.createdDate = today;
+      lines[i] = serializeTaskLine(parsed);
+      changed = true;
+    }
+    if (changed)
+      await vaultModify(app, tFile, lines.join("\n"));
+  }
+}
 async function stampMissingCreatedDates(app, paths, config) {
   const items = await collectItems(app, paths, config);
   const n = new Date();
-  const todayStr = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+  const todayStr2 = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
   const CREATED_RE = /%% @created:\d{4}-\d{2}-\d{2} %%/;
   const isDeleted = (node) => (node.tags ?? []).some((t) => normalizeTag(t) === "deleted");
   const isMaybeSomeday = (node) => (node.tags ?? []).some((t) => config.normMaybeSomeday.includes(normalizeTag(t)));
@@ -4280,7 +4331,7 @@ async function stampMissingCreatedDates(app, paths, config) {
       const parsed = parseTaskLine(lines[idx]);
       if (parsed.createdDate)
         continue;
-      parsed.createdDate = todayStr;
+      parsed.createdDate = todayStr2;
       lines[idx] = serializeTaskLine(parsed);
       changed = true;
     }
@@ -4488,6 +4539,7 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
     await tagUntaggedRecurrentCards(app, paths, config);
   }
   await moveCheckedCardsToDone(app, paths, config);
+  await stampHandDeletedLines(app, paths, config);
   await stampMissingCreatedDates(app, paths, config);
   await expandUncountedShorthand(app, paths);
   let items = await collectItems(app, paths, config);
@@ -4523,11 +4575,11 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
       items = await collectItems(app, paths, config);
   }
   if (config.normRecurrent) {
-    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    const todayStr2 = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
     const recurrentToMove = items.filter((i) => {
       if (!i.item.tags.some((t) => normalizeTag(t) === config.normRecurrent))
         return false;
-      if (extractSkipDate(i.item.text) === todayStr)
+      if (extractSkipDate(i.item.text) === todayStr2)
         return false;
       if (!hasRecurrentAnnotation(i.item.text, config.normRecurrent) || !hasValidTriggers(i.item.text, config.normRecurrent)) {
         return !hasChildWithTrigger(i.item.subs, config.normRecurrent);
@@ -4547,7 +4599,7 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
     for (const i of items) {
       if (!i.item.tags.some((t) => normalizeTag(t) === config.normRecurrent))
         continue;
-      if (await triggerRecurrentSubs(app, i.item.subs, i.filePath, config, today, todayStr))
+      if (await triggerRecurrentSubs(app, i.item.subs, i.filePath, config, today, todayStr2))
         anySubTriggered = true;
     }
     if (anySubTriggered)
@@ -5010,7 +5062,8 @@ function attachListeners(boardEl, config, app, refresh) {
         if (ok)
           refreshSoon();
         return ok;
-      }
+      },
+      hasMaybeSomedayTag(JSON.parse(card.dataset.tags || "[]"), config)
     );
   }
   const hasOwnClickEffect = (target) => {
@@ -5187,6 +5240,8 @@ function attachListeners(boardEl, config, app, refresh) {
       const n = new Date();
       parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
       parsed.leftOpen = false;
+      if (isInMaybeSomeday(entryAtLine(lines, filePath, config, subLineNum), config))
+        parsed.createdDate = parsed.doneDate;
     } else {
       parsed.doneDate = null;
     }
@@ -7316,6 +7371,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       const paths = await getTargetFilePaths(this.app, config);
       await stampMissingCreatedDates(this.app, paths, config);
       await moveCheckedCardsToDone(this.app, paths, config);
+      await stampHandDeletedLines(this.app, paths, config);
       await expandUncountedShorthand(this.app, paths);
       const items = [
         ...await collectItems(this.app, paths, config),

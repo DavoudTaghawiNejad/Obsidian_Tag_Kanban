@@ -14,6 +14,7 @@ import {
   linksToHtml,
   moveCheckedCardsToDone,
   normalizeTag,
+  stampHandDeletedLines,
   stampMissingCreatedDates,
   validateConfig,
 } from "./kanban";
@@ -1325,6 +1326,9 @@ export class KanbanStatisticsView extends ItemView {
       // backfilled here too — this page shouldn't depend on the Kanban
       // board having been opened first for its own numbers to be complete.
       await moveCheckedCardsToDone(this.app, paths, config);
+      // Same reasoning for a "#deleted" typed by hand, which otherwise has no
+      // deleted-date stamp and so wouldn't count as deleted here at all.
+      await stampHandDeletedLines(this.app, paths, config);
       // Normalizes "%% @ucc %%" → "%% @uncounted_children %%" on disk — this
       // page shouldn't depend on the board having normalized it first either.
       await expandUncountedShorthand(this.app, paths);
