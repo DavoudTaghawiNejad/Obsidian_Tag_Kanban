@@ -2024,10 +2024,11 @@ function textareaStyle() {
   return inputStyle() + "min-height:70px;resize:vertical;font-family:inherit;white-space:pre-wrap;overflow-wrap:break-word;";
 }
 var CHECKLIST_MARK = "\u2610";
+var CHECKLIST_PREFIX = CHECKLIST_MARK + " ";
 function formatNoteLines(cardIndent, notesText) {
   if (!notesText || !notesText.trim())
     return [];
-  const expanded = notesText.split(CHECKLIST_MARK).join("- [ ] ");
+  const expanded = notesText.replace(/☐[ \t]*/g, "- [ ] ");
   const rawLines = expanded.replace(/\r\n/g, "\n").split("\n");
   while (rawLines.length && rawLines[0].trim() === "")
     rawLines.shift();
@@ -2095,11 +2096,59 @@ function insertChecklistPrefix(textarea) {
   })();
   const leadingWs = (value.slice(lineStart, lineEnd).match(/^[ \t]*/) || [""])[0];
   const insertPos = lineStart + leadingWs.length;
-  const prefix = CHECKLIST_MARK;
+  const prefix = CHECKLIST_PREFIX;
   textarea.value = value.slice(0, insertPos) + prefix + value.slice(insertPos);
   const newPos = Math.max(pos, insertPos) + prefix.length;
   textarea.focus();
   textarea.setSelectionRange(newPos, newPos);
+}
+function listContinuation(line) {
+  const m = line.match(/^([ \t]*)(?:☐[ \t]*|-[ \t]+\[[ xX]\](?:[ \t]+|$)|-[ \t]+)/);
+  if (!m)
+    return null;
+  const marker = m[0].slice(m[1].length);
+  const next = marker.startsWith(CHECKLIST_MARK) ? CHECKLIST_PREFIX : marker.includes("[") ? "- [ ] " : "- ";
+  return { prefixLen: m[0].length, next: m[1] + next };
+}
+function insertTextUndoable(textarea, text) {
+  textarea.focus();
+  if (!textarea.ownerDocument.execCommand("insertText", false, text)) {
+    textarea.setRangeText(text, textarea.selectionStart, textarea.selectionEnd, "end");
+  }
+}
+function wireSubtaskTextarea(textarea, details) {
+  textarea.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing)
+      return;
+    const value = textarea.value;
+    const start = textarea.selectionStart ?? value.length;
+    const lineStart = start === 0 ? 0 : value.lastIndexOf("\n", start - 1) + 1;
+    const lineEndIdx = value.indexOf("\n", lineStart);
+    const line = value.slice(lineStart, lineEndIdx === -1 ? value.length : lineEndIdx);
+    const cont = listContinuation(line);
+    if (!cont || start < lineStart + cont.prefixLen)
+      return;
+    e.preventDefault();
+    insertTextUndoable(textarea, "\n" + cont.next);
+  });
+  const caretToEnd = () => {
+    const end = textarea.value.length;
+    textarea.setSelectionRange(end, end);
+  };
+  details.addEventListener("toggle", () => {
+    if (!details.open)
+      return;
+    textarea.focus();
+    caretToEnd();
+  });
+  textarea.addEventListener("focus", () => {
+    if (textarea.value === CHECKLIST_PREFIX && textarea.selectionStart < CHECKLIST_PREFIX.length)
+      caretToEnd();
+  });
+}
+var EMPTY_MARKER_LINE = /^[ \t]*(?:☐|-(?:[ \t]+\[[ xX]\])?)[ \t]*$/;
+function dropEmptyMarkerLines(text) {
+  return text.replace(/\r\n/g, "\n").split("\n").filter((l) => !EMPTY_MARKER_LINE.test(l)).join("\n");
 }
 function buttonHtml(label, accent) {
   const bg = accent ? "var(--kb-dialog-text, var(--text-normal))" : "var(--background-modifier-border)";
@@ -2299,7 +2348,7 @@ function showInputDialog(title, app, defaultDocName, onSubmit) {
     <input id="k-text" type="text" placeholder="Enter new item text..." style="${inputStyle()}" autofocus>
     <details id="k-notes-details" style="text-align:left;margin-bottom:10px;">
       <summary style="cursor:pointer;color:var(--text-muted);">Add subtasks</summary>
-      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;"></textarea>
+      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;">${CHECKLIST_PREFIX}</textarea>
       <div style="text-align:left;">${checklistButtonHtml("k-notes-checklist", "Insert checklist item")}</div>
     </details>
     <div style="text-align:left;">${uncountedCheckboxHtml("k-uncounted", "Don't count this card in statistics", false)}</div>
@@ -2314,7 +2363,7 @@ function showInputDialog(title, app, defaultDocName, onSubmit) {
   const getDocName = wireDocNameField(app, dialog, defaultDocName, () => submit(), close, setEscapeHandler);
   submit = () => {
     const v = input.value.trim();
-    const notes = notesInput.value;
+    const notes = dropEmptyMarkerLines(notesInput.value);
     const docName = getDocName();
     const uncounted = uncountedInput.checked;
     close();
@@ -2324,6 +2373,7 @@ function showInputDialog(title, app, defaultDocName, onSubmit) {
   addBtn.onclick = submit;
   cancelBtn.onclick = close;
   checklistBtn.onclick = () => insertChecklistPrefix(notesInput);
+  wireSubtaskTextarea(notesInput, dialog.querySelector("#k-notes-details"));
   input.onkeydown = (e) => {
     if (e.key === "Enter")
       submit();
@@ -2343,7 +2393,7 @@ function showDateDialog(title, defaultDate, app, onSubmit, opts = {}) {
     ${withText ? `<input id="k-text" type="text" placeholder="Enter new item text..." style="${inputStyle()}" autofocus>` : ""}
     ${withText ? `<details id="k-notes-details" style="text-align:left;margin-bottom:10px;">
       <summary style="cursor:pointer;color:var(--text-muted);">Add subtasks</summary>
-      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;"></textarea>
+      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;">${CHECKLIST_PREFIX}</textarea>
       <div style="text-align:left;">${checklistButtonHtml("k-notes-checklist", "Insert checklist item")}</div>
     </details>
     <div style="text-align:left;">${uncountedCheckboxHtml("k-uncounted", "Don't count this card in statistics", false)}</div>` : ""}
@@ -2371,6 +2421,7 @@ function showDateDialog(title, defaultDate, app, onSubmit, opts = {}) {
   const getDocName = withText ? wireDocNameField(app, dialog, defaultDocName ?? "", () => submit(true), close, setEscapeHandler) : null;
   if (checklistBtn && notesInput) {
     checklistBtn.onclick = () => insertChecklistPrefix(notesInput);
+    wireSubtaskTextarea(notesInput, dialog.querySelector("#k-notes-details"));
   }
   const presetBtns = dialog.querySelectorAll(".kb-date-preset");
   presetBtns.forEach((btn) => {
@@ -2390,7 +2441,7 @@ function showDateDialog(title, defaultDate, app, onSubmit, opts = {}) {
     if (withText && !t)
       return;
     const d = useDate ? dateInput.value : "";
-    const notes = notesInput?.value ?? "";
+    const notes = notesInput ? dropEmptyMarkerLines(notesInput.value) : "";
     const docName = getDocName?.();
     const uncounted = uncountedInput?.checked ?? false;
     close();
@@ -2600,12 +2651,12 @@ function showRecurrentTriggerDialog(app, onSubmit, existingTriggers = [], existi
 }
 function showSubtaskDialog(app, onSubmit) {
   const { dialog, close } = makeOverlay("kanban-subtask-dialog", app);
-  const prefill = CHECKLIST_MARK;
+  const prefill = CHECKLIST_PREFIX;
   dialog.innerHTML = `<h3 style="margin:0 0 10px;font-size:1.1em;">Add subtask</h3>
     <input id="k-task" type="text" placeholder="Enter subtask text..." style="${inputStyle()}" value="${prefill}">
     <details id="k-subs-details" style="text-align:left;margin-bottom:10px;">
       <summary style="cursor:pointer;color:var(--text-muted);">Add nested subtasks</summary>
-      <textarea id="k-subs" placeholder="Subtasks of this subtask..." style="${textareaStyle()}margin-top:10px;"></textarea>
+      <textarea id="k-subs" placeholder="Subtasks of this subtask..." style="${textareaStyle()}margin-top:10px;">${CHECKLIST_PREFIX}</textarea>
       <div style="text-align:left;">${checklistButtonHtml("k-subs-checklist", "Insert checklist item")}</div>
     </details>
     <div id="k-actions" style="display:flex;gap:10px;justify-content:center;">${buttonHtml("Add", true)}${buttonHtml("Cancel", false)}</div>`;
@@ -2615,7 +2666,7 @@ function showSubtaskDialog(app, onSubmit) {
   const checklistBtn = dialog.querySelector("#k-subs-checklist");
   const submit = () => {
     const taskLine = taskInput.value;
-    const subsText = subsInput.value;
+    const subsText = dropEmptyMarkerLines(subsInput.value);
     close();
     if (!taskLine.trim() && !subsText.trim())
       return;
@@ -2625,6 +2676,7 @@ function showSubtaskDialog(app, onSubmit) {
   addBtn.onclick = submit;
   cancelBtn.onclick = close;
   checklistBtn.onclick = () => insertChecklistPrefix(subsInput);
+  wireSubtaskTextarea(subsInput, dialog.querySelector("#k-subs-details"));
   taskInput.onkeydown = (e) => {
     if (e.key === "Enter") {
       e.preventDefault();

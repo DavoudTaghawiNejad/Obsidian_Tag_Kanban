@@ -3112,6 +3112,10 @@ function textareaStyle() {
 // Placeholder glyph shown on the checklist-insert button; expanded to "- [ ] "
 // before a note/subtask line is otherwise processed.
 const CHECKLIST_MARK = "☐"; // ☐
+// What actually gets inserted/prefilled: the glyph followed by a space, so
+// typed text doesn't butt up against it. formatNoteLines absorbs that space
+// when expanding the glyph, so it never doubles up as "- [ ]  text".
+const CHECKLIST_PREFIX = CHECKLIST_MARK + " ";
 
 // Turns pasted/typed notes text into sub-bullet lines under a newly created card.
 // Lines already formatted as "- text" or "- [ ]"/"- [x]" checkboxes are kept as-is;
@@ -3122,7 +3126,7 @@ const CHECKLIST_MARK = "☐"; // ☐
 // shifted one level under the card's own indent.
 function formatNoteLines(cardIndent: string, notesText: string): string[] {
   if (!notesText || !notesText.trim()) return [];
-  const expanded = notesText.split(CHECKLIST_MARK).join("- [ ] ");
+  const expanded = notesText.replace(/☐[ \t]*/g, "- [ ] ");
   const rawLines = expanded.replace(/\r\n/g, "\n").split("\n");
   while (rawLines.length && rawLines[0].trim() === "") rawLines.shift();
   while (rawLines.length && rawLines[rawLines.length - 1].trim() === "") rawLines.pop();
@@ -3187,7 +3191,7 @@ function docNameFieldHtml() {
   </div>`;
 }
 
-// Inserts the checklist placeholder glyph at the start of the line the cursor is
+// Inserts the checklist placeholder glyph (plus a space) at the start of the line the cursor is
 // currently on, after any existing leading whitespace so indentation is preserved.
 // The glyph is expanded to "- [ ] " by formatNoteLines when the card/subtask is saved.
 function insertChecklistPrefix(textarea: HTMLTextAreaElement) {
@@ -3197,11 +3201,83 @@ function insertChecklistPrefix(textarea: HTMLTextAreaElement) {
   const lineEnd = (() => { const i = value.indexOf("\n", lineStart); return i === -1 ? value.length : i; })();
   const leadingWs = (value.slice(lineStart, lineEnd).match(/^[ \t]*/) || [""])[0];
   const insertPos = lineStart + leadingWs.length;
-  const prefix = CHECKLIST_MARK;
+  const prefix = CHECKLIST_PREFIX;
   textarea.value = value.slice(0, insertPos) + prefix + value.slice(insertPos);
   const newPos = Math.max(pos, insertPos) + prefix.length;
   textarea.focus();
   textarea.setSelectionRange(newPos, newPos);
+}
+
+// The list marker a subtask-textarea line starts with — the "☐" glyph,
+// "- [ ]"/"- [x]", or a "- " bullet — and the indentation + marker the next
+// line should get when Enter is pressed on it. The continuation is always the
+// marker followed by a single space; a checked "- [x]" continues as an
+// unchecked "- [ ] ".
+// Only the forms formatNoteLines turns into proper markdown are recognized:
+// "*"/"+" bullets would come out as "- * text", so they aren't continued.
+function listContinuation(line: string): { prefixLen: number; next: string } | null {
+  const m = line.match(/^([ \t]*)(?:☐[ \t]*|-[ \t]+\[[ xX]\](?:[ \t]+|$)|-[ \t]+)/);
+  if (!m) return null;
+  const marker = m[0].slice(m[1].length);
+  const next = marker.startsWith(CHECKLIST_MARK) ? CHECKLIST_PREFIX : marker.includes("[") ? "- [ ] " : "- ";
+  return { prefixLen: m[0].length, next: m[1] + next };
+}
+
+// Inserts text at the caret (replacing any selection) through the browser's
+// own editing pipeline, so the textarea's native undo stack stays intact —
+// assigning .value directly would leave Cmd+Z unable to step back past it.
+// ownerDocument rather than the global document: the dialog may live in a
+// popout window (see _dialogDoc).
+function insertTextUndoable(textarea: HTMLTextAreaElement, text: string) {
+  textarea.focus();
+  if (!textarea.ownerDocument.execCommand("insertText", false, text)) {
+    textarea.setRangeText(text, textarea.selectionStart, textarea.selectionEnd, "end");
+  }
+}
+
+// Subtask textareas start prefilled with CHECKLIST_PREFIX and behave like a
+// markdown list editor: a plain Enter on a line that starts with a marker
+// opens the next line with the same indentation and marker (even when the
+// current item is still empty). Shift+Enter is left alone as the way to get a
+// newline without a marker. Opening the <details> the textarea sits in puts
+// the caret right after the prefilled glyph, ready to type.
+function wireSubtaskTextarea(textarea: HTMLTextAreaElement, details: HTMLDetailsElement) {
+  textarea.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+    const value = textarea.value;
+    const start = textarea.selectionStart ?? value.length;
+    const lineStart = start === 0 ? 0 : value.lastIndexOf("\n", start - 1) + 1;
+    const lineEndIdx = value.indexOf("\n", lineStart);
+    const line = value.slice(lineStart, lineEndIdx === -1 ? value.length : lineEndIdx);
+    const cont = listContinuation(line);
+    // Caret inside the indentation/marker itself: a plain newline there just
+    // pushes the item down, so let the default Enter happen.
+    if (!cont || start < lineStart + cont.prefixLen) return;
+    e.preventDefault();
+    insertTextUndoable(textarea, "\n" + cont.next);
+  });
+  const caretToEnd = () => {
+    const end = textarea.value.length;
+    textarea.setSelectionRange(end, end);
+  };
+  details.addEventListener("toggle", () => {
+    if (!details.open) return;
+    textarea.focus();
+    caretToEnd();
+  });
+  // Tabbing into the untouched textarea would otherwise leave the caret in
+  // front of the prefilled glyph, so typed text would land before it.
+  textarea.addEventListener("focus", () => {
+    if (textarea.value === CHECKLIST_PREFIX && textarea.selectionStart < CHECKLIST_PREFIX.length) caretToEnd();
+  });
+}
+
+// Lines holding nothing but a list marker ("☐", "- [ ]", "-"): the prefill of
+// an untouched subtask textarea, or the marker the Enter continuation leaves
+// on the last line. Dropped before submit so they don't become empty subtasks.
+const EMPTY_MARKER_LINE = /^[ \t]*(?:☐|-(?:[ \t]+\[[ xX]\])?)[ \t]*$/;
+function dropEmptyMarkerLines(text: string): string {
+  return text.replace(/\r\n/g, "\n").split("\n").filter((l) => !EMPTY_MARKER_LINE.test(l)).join("\n");
 }
 
 function buttonHtml(label: string, accent: boolean) {
@@ -3440,7 +3516,7 @@ function showInputDialog(title: string, app: App, defaultDocName: string, onSubm
     <input id="k-text" type="text" placeholder="Enter new item text..." style="${inputStyle()}" autofocus>
     <details id="k-notes-details" style="text-align:left;margin-bottom:10px;">
       <summary style="cursor:pointer;color:var(--text-muted);">Add subtasks</summary>
-      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;"></textarea>
+      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;">${CHECKLIST_PREFIX}</textarea>
       <div style="text-align:left;">${checklistButtonHtml("k-notes-checklist", "Insert checklist item")}</div>
     </details>
     <div style="text-align:left;">${uncountedCheckboxHtml("k-uncounted", "Don't count this card in statistics", false)}</div>
@@ -3456,7 +3532,7 @@ function showInputDialog(title: string, app: App, defaultDocName: string, onSubm
   const getDocName = wireDocNameField(app, dialog, defaultDocName, () => submit(), close, setEscapeHandler);
   submit = () => {
     const v = input.value.trim();
-    const notes = notesInput.value;
+    const notes = dropEmptyMarkerLines(notesInput.value);
     const docName = getDocName();
     const uncounted = uncountedInput.checked;
     close();
@@ -3465,6 +3541,7 @@ function showInputDialog(title: string, app: App, defaultDocName: string, onSubm
   addBtn.onclick = submit;
   cancelBtn.onclick = close;
   checklistBtn.onclick = () => insertChecklistPrefix(notesInput);
+  wireSubtaskTextarea(notesInput, dialog.querySelector("#k-notes-details") as HTMLDetailsElement);
   input.onkeydown = (e) => {
     if (e.key === "Enter") submit();
   };
@@ -3499,7 +3576,7 @@ function showDateDialog(
     ${withText ? `<input id="k-text" type="text" placeholder="Enter new item text..." style="${inputStyle()}" autofocus>` : ""}
     ${withText ? `<details id="k-notes-details" style="text-align:left;margin-bottom:10px;">
       <summary style="cursor:pointer;color:var(--text-muted);">Add subtasks</summary>
-      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;"></textarea>
+      <textarea id="k-notes" placeholder="Subtasks..." style="${textareaStyle()}margin-top:10px;">${CHECKLIST_PREFIX}</textarea>
       <div style="text-align:left;">${checklistButtonHtml("k-notes-checklist", "Insert checklist item")}</div>
     </details>
     <div style="text-align:left;">${uncountedCheckboxHtml("k-uncounted", "Don't count this card in statistics", false)}</div>` : ""}
@@ -3529,6 +3606,7 @@ function showDateDialog(
 
   if (checklistBtn && notesInput) {
     checklistBtn.onclick = () => insertChecklistPrefix(notesInput);
+    wireSubtaskTextarea(notesInput, dialog.querySelector("#k-notes-details") as HTMLDetailsElement);
   }
 
   const presetBtns = dialog.querySelectorAll<HTMLButtonElement>(".kb-date-preset");
@@ -3546,7 +3624,7 @@ function showDateDialog(
     const t = textInput?.value.trim() ?? "";
     if (withText && !t) return;
     const d = useDate ? dateInput.value : "";
-    const notes = notesInput?.value ?? "";
+    const notes = notesInput ? dropEmptyMarkerLines(notesInput.value) : "";
     const docName = getDocName?.();
     const uncounted = uncountedInput?.checked ?? false;
     close();
@@ -3787,12 +3865,12 @@ function showRecurrentTriggerDialog(
 
 function showSubtaskDialog(app: App, onSubmit: (text: string) => void) {
   const { dialog, close } = makeOverlay("kanban-subtask-dialog", app);
-  const prefill = CHECKLIST_MARK;
+  const prefill = CHECKLIST_PREFIX;
   dialog.innerHTML = `<h3 style="margin:0 0 10px;font-size:1.1em;">Add subtask</h3>
     <input id="k-task" type="text" placeholder="Enter subtask text..." style="${inputStyle()}" value="${prefill}">
     <details id="k-subs-details" style="text-align:left;margin-bottom:10px;">
       <summary style="cursor:pointer;color:var(--text-muted);">Add nested subtasks</summary>
-      <textarea id="k-subs" placeholder="Subtasks of this subtask..." style="${textareaStyle()}margin-top:10px;"></textarea>
+      <textarea id="k-subs" placeholder="Subtasks of this subtask..." style="${textareaStyle()}margin-top:10px;">${CHECKLIST_PREFIX}</textarea>
       <div style="text-align:left;">${checklistButtonHtml("k-subs-checklist", "Insert checklist item")}</div>
     </details>
     <div id="k-actions" style="display:flex;gap:10px;justify-content:center;">${buttonHtml("Add", true)}${buttonHtml("Cancel", false)}</div>`;
@@ -3802,7 +3880,7 @@ function showSubtaskDialog(app: App, onSubmit: (text: string) => void) {
   const checklistBtn = dialog.querySelector("#k-subs-checklist") as HTMLButtonElement;
   const submit = () => {
     const taskLine = taskInput.value;
-    const subsText = subsInput.value;
+    const subsText = dropEmptyMarkerLines(subsInput.value);
     close();
     if (!taskLine.trim() && !subsText.trim()) return;
     // Children typed in the subtasks box are nested one level under the task
@@ -3816,6 +3894,7 @@ function showSubtaskDialog(app: App, onSubmit: (text: string) => void) {
   addBtn.onclick = submit;
   cancelBtn.onclick = close;
   checklistBtn.onclick = () => insertChecklistPrefix(subsInput);
+  wireSubtaskTextarea(subsInput, dialog.querySelector("#k-subs-details") as HTMLDetailsElement);
   taskInput.onkeydown = (e) => {
     if (e.key === "Enter") { e.preventDefault(); submit(); }
   };
