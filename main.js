@@ -70,6 +70,8 @@ function resolveColumnColorHex(norm, settings, normProject, normMaybeSomeday, no
 }
 function buildConfig(settings) {
   const normKanban = settings.kanban.map(normalizeTag);
+  const normLeftOpen = normalizeLeftOpenName(settings.leftOpenTag);
+  setLeftOpenName(normLeftOpen);
   const normMaybeSomeday = (settings.maybeSomedayColumns || []).map(normalizeTag);
   const normActive = (settings.activeColumns && settings.activeColumns.length ? settings.activeColumns : ["#next", "#important", "#today"]).map(normalizeTag).filter((t) => !normMaybeSomeday.includes(t));
   const normProject = (settings.projectColumns || []).map(normalizeTag);
@@ -108,6 +110,7 @@ function buildConfig(settings) {
     normLater: normalizeTag(settings.laterColumn),
     recurrentColumn: settings.recurrentColumn || "#recurrent",
     normRecurrent: normalizeTag(settings.recurrentColumn || "#recurrent"),
+    normLeftOpen,
     maybeSomedayColumns: settings.maybeSomedayColumns || [],
     normMaybeSomeday,
     normProject,
@@ -183,6 +186,19 @@ function extractTags(text) {
 var DELETED_TAG = "#deleted";
 var isDeletedTag = (t) => normalizeTag(t) === normalizeTag(DELETED_TAG);
 var ARCHIVED_TAG = "#archived";
+var DEFAULT_LEFT_OPEN_NAME = "left_open";
+var leftOpenName = DEFAULT_LEFT_OPEN_NAME;
+var leftOpenRe = /%%\s*@left_open\s*%%/i;
+function normalizeLeftOpenName(raw) {
+  const name = (raw || "").replace(/%%/g, "").trim().replace(/^[@#]+/, "").toLowerCase();
+  return /^[a-z_][\w-]*$/.test(name) ? name : DEFAULT_LEFT_OPEN_NAME;
+}
+function setLeftOpenName(name) {
+  if (name === leftOpenName)
+    return;
+  leftOpenName = name;
+  leftOpenRe = new RegExp(`%%\\s*@${name}\\s*%%`, "i");
+}
 var UNCOUNTED_RE = /%%\s*@uncounted\s*%%/;
 var UNCOUNTED_CHILDREN_RE = /%%\s*@(?:uncounted_children|ucc)\s*%%/;
 function isUncountedText(text) {
@@ -224,6 +240,7 @@ function parseTaskLine(raw) {
     deletedDate = dlm[1];
   const uncounted = UNCOUNTED_RE.test(rest);
   const uncountedChildren = UNCOUNTED_CHILDREN_RE.test(rest);
+  const leftOpen = leftOpenRe.test(rest);
   rest = rest.replace(/\s*%%[\s\S]*?%%\s*/g, " ").trim();
   let date = null;
   const dm = rest.match(/(^|\s)(@\d{4}-\d{2}-\d{2})\b/);
@@ -257,7 +274,7 @@ function parseTaskLine(raw) {
   }
   const tags = rest.match(/(?<!\w)#\w+/g) || [];
   const text = rest.replace(/\s*(?<!\w)#\w+/g, "").trim();
-  return { indent, bullet, checked, text, tags, date, doneDate, createdDate, deletedDate, orderDigits, skipDate, color, dependsOn, uncounted, uncountedChildren };
+  return { indent, bullet, checked, text, tags, date, doneDate, createdDate, deletedDate, orderDigits, skipDate, color, dependsOn, uncounted, uncountedChildren, leftOpen };
 }
 function serializeTaskLine(t) {
   const parts = [];
@@ -292,6 +309,9 @@ function serializeTaskLine(t) {
   }
   if (t.uncountedChildren) {
     parts.push("%% @uncounted_children %%");
+  }
+  if (t.leftOpen) {
+    parts.push(`%% @${leftOpenName} %%`);
   }
   return t.indent + parts.join(" ");
 }
@@ -923,7 +943,8 @@ function renderCheckbox(text, opts = {}) {
     subLine = null,
     parentTag = null,
     parentDigits = null,
-    depToggle
+    depToggle,
+    leftOpen = false
   } = opts;
   let content = text.trim();
   let cbHtml = "";
@@ -952,7 +973,8 @@ function renderCheckbox(text, opts = {}) {
   if (vaultName)
     content = linksToHtml(content, vaultName);
   content = formatInlineEmphasis(content);
-  const promoteHtml = enablePromotion && isSub && subLine && parentTag && parentDigits !== null ? `<span class="promote-icon" style="margin-left:6px;font-size:1.2em;cursor:pointer;color:var(--kb-accent);"
+  const promoteHtml = leftOpen && isSub && subLine ? `<span class="kb-left-open-icon" title="Left open \u2014 click to remove the mark" style="margin-left:6px;font-size:1.2em;cursor:pointer;color:var(--kb-accent);"
+           data-line="${subLine}">&#8856;</span>` : enablePromotion && isSub && subLine && parentTag && parentDigits !== null ? `<span class="promote-icon" style="margin-left:6px;font-size:1.2em;cursor:pointer;color:var(--kb-accent);"
            data-line="${subLine}" data-parent-tag="${parentTag}" data-parent-digits="${parentDigits}">&#9655</span>` : promoted && isSub ? `<span class="promoted-icon" title="Already its own card" style="margin-left:6px;font-size:1.2em;color:var(--kb-accent);">&#9679;</span>` : "";
   return `${cbHtml}${toggleHtml}${content}${promoteHtml}`;
 }
@@ -961,6 +983,14 @@ var fileEntryCache = /* @__PURE__ */ new Map();
 var pendingForceExpand = /* @__PURE__ */ new Set();
 function forceExpandKey(filePath, line) {
   return `${filePath}:${line}`;
+}
+var leaveOpenMarks = /* @__PURE__ */ new Set();
+function leaveOpenKey(filePath, cardText) {
+  return `${filePath}
+${cardText.replace(/\s*%%[\s\S]*?%%\s*/g, " ").trim()}`;
+}
+function clearLeaveOpenMarks() {
+  leaveOpenMarks.clear();
 }
 var currentlyExpandedKey = null;
 var leftBoardAt = null;
@@ -1270,6 +1300,7 @@ async function moveToColumn(app, filePath, lineNum, originalTags, targetTag, isD
       const n2 = new Date();
       const todayStr = `${n2.getFullYear()}-${String(n2.getMonth() + 1).padStart(2, "0")}-${String(n2.getDate()).padStart(2, "0")}`;
       parsed.doneDate = todayStr;
+      parsed.leftOpen = false;
       if (!parsed.createdDate)
         parsed.createdDate = todayStr;
     } else if (!(config.normRecurrent && normalizeTag(targetTag) === config.normRecurrent)) {
@@ -1296,6 +1327,7 @@ async function moveToColumn(app, filePath, lineNum, originalTags, targetTag, isD
 }
 function resetSubLineForRecurrence(parsed, rawLine, config) {
   let changed = false;
+  let droppedDoneTag = false;
   if (parsed.checked === true) {
     const repeatSpec = extractRepeatSpec(rawLine);
     if (repeatSpec) {
@@ -1304,12 +1336,21 @@ function resetSubLineForRecurrence(parsed, rawLine, config) {
     }
     parsed.checked = false;
     parsed.doneDate = null;
+    const before = parsed.tags.length;
     parsed.tags = parsed.tags.filter((t) => normalizeTag(t) !== config.normDone);
+    droppedDoneTag = parsed.tags.length !== before;
     changed = true;
   }
   const hasOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
+  if (droppedDoneTag && !hasOwnKanbanTag && parsed.orderDigits !== null) {
+    parsed.orderDigits = null;
+  }
   if (!hasOwnKanbanTag && parsed.createdDate) {
     parsed.createdDate = null;
+    changed = true;
+  }
+  if (parsed.leftOpen) {
+    parsed.leftOpen = false;
     changed = true;
   }
   return changed;
@@ -1544,11 +1585,12 @@ async function archiveToSection(app, filePath, mainLineNum, subLines, config, _i
       const parsed = parseTaskLine(lines[idx]);
       const isMain = idx === mainLineNum - 1;
       const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-      const keepOwnTag = !isMain && hasRecurrentInBlock && hadOwnKanbanTag && !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
+      const isRecurringLine = !!config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent);
+      const keepOwnTag = !isMain && hadOwnKanbanTag && (hasRecurrentInBlock ? !isRecurringLine : parsed.checked !== true);
       if (!keepOwnTag) {
         parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+        parsed.orderDigits = null;
       }
-      parsed.orderDigits = null;
       const repeatSpec = extractRepeatSpec(lines[idx]);
       if (keepRecurring && config.normRecurrent && !underArchived && hasRecurrentAnnotation(lines[idx], config.normRecurrent) && (_isTopLevel || repeatSpec !== null || isMain && returnsToRecurrent)) {
         hasRecurrentInBlock = true;
@@ -1603,6 +1645,24 @@ async function archiveToSection(app, filePath, mainLineNum, subLines, config, _i
       else if (!mainParsed.tags.some((t) => normalizeTag(t) === archivedNorm))
         mainParsed.tags.push(ARCHIVED_TAG);
       lines[mainIdx] = serializeTaskLine(mainParsed);
+      const archiveSubtasks = (subs) => {
+        for (const sub of subs ?? []) {
+          const idx = sub.line - 1;
+          if (idx < 0 || idx >= lines.length)
+            continue;
+          const parsed = parseTaskLine(lines[idx]);
+          if (parsed.tags.some(isDeletedTag) || parsed.tags.some(isArchivedTag))
+            continue;
+          if (parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban)))
+            continue;
+          if (parsed.checked !== null) {
+            parsed.tags.push(ARCHIVED_TAG);
+            lines[idx] = serializeTaskLine(parsed);
+          }
+          archiveSubtasks(sub.subs);
+        }
+      };
+      archiveSubtasks(subLines);
     } else if (_isTopLevel && !hasRecurrentInBlock) {
       const mainParsedForMatch = parseTaskLine(lines[mainIdx]);
       const blockLines = lines.slice(mainIdx, endIdx + 1).map((l) => `> ${l}`);
@@ -3327,6 +3387,7 @@ function wireSubtaskTree(app, containerEl, titleEl, root, config, onEditSubtask,
       if (parsed.checked) {
         const n = new Date();
         parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+        parsed.leftOpen = false;
       } else {
         parsed.doneDate = null;
       }
@@ -3763,6 +3824,26 @@ function hasUnchecked(subs) {
   }
   return false;
 }
+function untrackedOpenSubtasks(subs, config) {
+  const found = [];
+  const walk = (list) => {
+    for (const s of list ?? []) {
+      if (isDeletedItem(s) || isArchivedItem(s))
+        continue;
+      if ((s.tags ?? []).some((t) => matchesKanbanTag(t, config.normKanban)))
+        continue;
+      if (isCheckboxItem(s) && !isCheckedItem(s) && !leftOpenRe.test(s.text ?? ""))
+        found.push(s);
+      if (s.subs?.length)
+        walk(s.subs);
+    }
+  };
+  walk(subs);
+  return found;
+}
+function isArchiveBlocked(item, config) {
+  return item.item.tags.some((t) => normalizeTag(t) === config.normDone) && untrackedOpenSubtasks(item.item.subs, config).length > 0;
+}
 var SOURCE_DOC_ICON = `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/></svg>`;
 function buildParentPreviewHTML(parentRawText, config, vaultName) {
   let display = parentRawText.replace(/\s*%%[\s\S]*?%%\s*/g, " ").replace(/\s*✅\d{4}-\d{2}-\d{2}/, "").trim();
@@ -3836,7 +3917,9 @@ function createCardHTML(item, isMulti, currentNorm, config, vaultName) {
   }
   const isProjectColumn = config.normProject.includes(currentNorm);
   const isDoneColumn = currentNorm === config.normDone;
-  const hasUnmanagedWork = isProjectColumn && hasUnchecked(item.item.subs) && !hasActiveKanban(item.item.subs) && !allUncheckedInLaterOrRecurrent(item.item.subs) || isDoneColumn && hasUnchecked(item.item.subs);
+  const archiveBlocked = isDoneColumn && untrackedOpenSubtasks(item.item.subs, config).length > 0;
+  const hasUnmanagedWork = isProjectColumn && hasUnchecked(item.item.subs) && !hasActiveKanban(item.item.subs) && !allUncheckedInLaterOrRecurrent(item.item.subs) || archiveBlocked;
+  const showLeaveOpen = archiveBlocked && leaveOpenMarks.has(leaveOpenKey(item.filePath, item.item.text));
   function renderSub(sub, depth) {
     const parentTag = item.item.tags.find((t) => normalizeTag(t) === currentNorm) || "";
     const hasCheckbox = /^- \[[ xX]\] /.test(sub.text);
@@ -3856,7 +3939,8 @@ function createCardHTML(item, isMulti, currentNorm, config, vaultName) {
       promoted: alreadyTagged,
       subLine: sub.line,
       parentTag,
-      parentDigits: item.digits
+      parentDigits: item.digits,
+      leftOpen: hasCheckbox && !isChecked && !alreadyTagged && leftOpenRe.test(sub.text)
     });
     const subLastLine = maxSubLine(sub.subs) || sub.line;
     const subStyle = `margin:4px 0;line-height:1.5;${config.fontSizeSubtask ? `font-size:${config.fontSizeSubtask};` : ""}`;
@@ -3878,12 +3962,15 @@ function createCardHTML(item, isMulti, currentNorm, config, vaultName) {
     colorStyle = needsSeparator ? `border:6px solid ${cardColor}!important;outline:3px solid #fff!important;` : `border:6px solid ${cardColor}!important;`;
   }
   const titleStyle = `padding:6px 0;font-weight:${TITLE_FONT_WEIGHT};color:${textColor};text-align:left;line-height:${TITLE_LINE_H};${config.fontSizeCardTitle ? `font-size:${config.fontSizeCardTitle};` : ""}`;
+  const leaveOpenBtn = `<button class="kb-leave-open" title="Mark the open subtasks as left open, so this card can be archived" style="position:absolute;top:4px;right:24px;height:24px;padding:0 8px;border-radius:12px;border:1px solid var(--background-modifier-border);background:none;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:0.75em;white-space:nowrap;color:inherit;">leave open</button>`;
+  const titleSpacer = showLeaveOpen ? `<span aria-hidden="true" class="kb-leave-open-spacer" style="float:right;width:18px;height:${TITLE_LINE_H}em;"></span>` : iconSpacer(18);
   const bodyHTML = hasSubs ? `<div style="position:relative;">
          <div class="card-title" style="${titleStyle}cursor:pointer;"
               onclick="this.closest('.kanban-card').querySelector('details').toggleAttribute('open')">
-           ${iconSpacer(18)}${mainContent}
+           ${titleSpacer}${mainContent}
            <span class="kb-expand-arrow" style="position:absolute;top:6px;right:2px;font-size:1.1em;line-height:1;color:var(--kb-accent);user-select:none;">${isExpanded ? "\u25B2" : "\u25BC"}</span>
          </div>
+         ${showLeaveOpen ? leaveOpenBtn : ""}
          <details ${isExpanded ? "open" : ""} style="margin:4px 0 0 0;">
            <summary style="display:none;"></summary>
            <div style="padding-left:8px;">${renderSubTree(item.item.subs)}</div>
@@ -3912,7 +3999,7 @@ function createCardHTML(item, isMulti, currentNorm, config, vaultName) {
     data-raw="${rawText.replace(/"/g, "&quot;")}"
     data-digits="${item.digits || ""}"
     data-tags='${JSON.stringify(item.item.tags).replace(/'/g, "&#39;")}'
-    data-subs='${JSON.stringify(item.item.subs.map((s) => ({ line: s.line, text: s.text, subs: s.subs || [] }))).replace(/'/g, "&#39;")}'
+    data-subs='${JSON.stringify(item.item.subs.map((s) => ({ line: s.line, text: s.text, tags: s.tags || [], subs: s.subs || [] }))).replace(/'/g, "&#39;")}'
     data-is-promoted="${item.isPromoted || false}"
     data-color="${cardColor || ""}"
     style="padding:10px 14px;margin:8px 0;border-radius:10px;background:var(--kb-card-bg);color:var(--kb-text);
@@ -4063,6 +4150,9 @@ function buildColorCSS(config) {
     #kanban-wrapper [data-col-norm]{background:var(--kb-col-bg);color:var(--kb-text);}
     #kanban-wrapper [data-col-norm][data-col-active="1"]{background:var(--kb-accent);color:var(--text-on-accent);font-weight:600;}
     #kanban-wrapper .kanban-card,.card-title{color:var(--kb-text);}
+    #kanban-wrapper .kanban-card .kb-leave-open{display:none!important;}
+    #kanban-wrapper .kanban-card:has(details[open]) .kb-leave-open{display:flex!important;}
+    #kanban-wrapper .kanban-card:has(details[open]) .kb-leave-open-spacer{width:106px!important;}
     ${perColRules}
     #kanban-wrapper [data-col-container][data-col-overlimit="1"]{background:${overLimit}!important;}
     #kanban-wrapper [data-col-container][data-col-overlimit="1"] h4,
@@ -4117,11 +4207,21 @@ async function moveCheckedCardsToDone(app, paths, config) {
     let changed = false;
     for (let i = 0; i < lines.length; i++) {
       const parsed = parseTaskLine(lines[i]);
+      const alreadyDone = parsed.tags.some((t) => normalizeTag(t) === config.normDone);
+      if (parsed.checked === false && alreadyDone && parsed.leftOpen) {
+        parsed.leftOpen = false;
+        lines[i] = serializeTaskLine(parsed);
+        changed = true;
+        continue;
+      }
       if (parsed.checked !== true)
         continue;
       let lineChanged = false;
+      if (parsed.leftOpen) {
+        parsed.leftOpen = false;
+        lineChanged = true;
+      }
       const hasOwnKanbanTag = parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban));
-      const alreadyDone = parsed.tags.some((t) => normalizeTag(t) === config.normDone);
       if (hasOwnKanbanTag && !alreadyDone) {
         parsed.tags = parsed.tags.filter((t) => !matchesKanbanTag(t, config.normKanban));
         parsed.tags.push(config.doneColumn);
@@ -4459,6 +4559,15 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
     items = await collectItems(app, paths, config);
   for (const i of items)
     pendingForceExpand.delete(forceExpandKey(i.filePath, i.item.line));
+  if (leaveOpenMarks.size) {
+    const stillBlocked = new Set(
+      items.filter((i) => isArchiveBlocked(i, config)).map((i) => leaveOpenKey(i.filePath, i.item.text))
+    );
+    for (const key of Array.from(leaveOpenMarks)) {
+      if (!stillBlocked.has(key))
+        leaveOpenMarks.delete(key);
+    }
+  }
   const columns = groupByColumns(items, config);
   await assignInitialOrders(app, columns, config);
   const laterColData = columns[config.normLater];
@@ -4905,7 +5014,7 @@ function attachListeners(boardEl, config, app, refresh) {
     );
   }
   const hasOwnClickEffect = (target) => {
-    if (target.closest("a,button,.promote-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check,.kb-add-sub")) {
+    if (target.closest("a,button,.promote-icon,.kb-left-open-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check,.kb-add-sub")) {
       return true;
     }
     const titleDiv = target.closest(".card-title");
@@ -5037,7 +5146,6 @@ function attachListeners(boardEl, config, app, refresh) {
         }
       );
     } else {
-      const openOnDone = isDone && hasUnchecked(card.subs);
       const ok = await moveToColumn(
         app,
         card.filePath,
@@ -5051,11 +5159,8 @@ function attachListeners(boardEl, config, app, refresh) {
         null,
         wasLater
       );
-      if (ok) {
-        if (openOnDone)
-          pendingForceExpand.add(forceExpandKey(card.filePath, card.lineNum));
+      if (ok)
         refreshSoon();
-      }
     }
     currentInsertIndex = -1;
   }
@@ -5081,6 +5186,7 @@ function attachListeners(boardEl, config, app, refresh) {
     if (parsed.checked) {
       const n = new Date();
       parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+      parsed.leftOpen = false;
     } else {
       parsed.doneDate = null;
     }
@@ -5144,6 +5250,34 @@ function attachListeners(boardEl, config, app, refresh) {
       config,
       refreshSoon
     );
+  }
+  async function onLeftOpenIconClick(e) {
+    const icon = e.target.closest(".kb-left-open-icon");
+    if (!icon)
+      return;
+    e.stopPropagation();
+    const card = icon.closest(".kanban-card");
+    if (!card)
+      return;
+    const filePath = card.dataset.file;
+    const lineNum = parseInt(icon.dataset.line, 10);
+    if (!filePath || isNaN(lineNum) || lineNum < 1)
+      return;
+    try {
+      const { tFile, lines } = await readFileLines(app, filePath);
+      if (lineNum > lines.length)
+        return;
+      const parsed = parseTaskLine(lines[lineNum - 1]);
+      if (!parsed.leftOpen)
+        return;
+      parsed.leftOpen = false;
+      lines[lineNum - 1] = serializeTaskLine(parsed);
+      await writeFileLines(app, tFile, lines);
+    } catch (err) {
+      console.error("onLeftOpenIconClick failed:", err);
+      return;
+    }
+    refresh();
   }
   async function onDemoteClick(e) {
     const btn = e.target.closest(".demote-btn");
@@ -5210,7 +5344,7 @@ function attachListeners(boardEl, config, app, refresh) {
     const card = e.target.closest(".kanban-card");
     if (!card)
       return;
-    if (e.target.closest("a,button,.promote-icon,.demote-btn,.kb-date-label,.kb-trigger-label"))
+    if (e.target.closest("a,button,.promote-icon,.kb-left-open-icon,.demote-btn,.kb-date-label,.kb-trigger-label"))
       return;
     const titleDiv = e.target.closest(".card-title");
     if (titleDiv) {
@@ -5320,7 +5454,7 @@ function attachListeners(boardEl, config, app, refresh) {
     }));
   }
   async function onSubDblClick(e) {
-    if (e.target.closest("a,button,.promote-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check"))
+    if (e.target.closest("a,button,.promote-icon,.kb-left-open-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check"))
       return;
     const subRow = e.target.closest(".kb-sub-row");
     if (!subRow)
@@ -5632,7 +5766,7 @@ function attachListeners(boardEl, config, app, refresh) {
     }
     if (boardEl.querySelector(".card-edit-input"))
       return;
-    if (e.target.closest("button,a,input,textarea,.promote-icon,.demote-btn"))
+    if (e.target.closest("button,a,input,textarea,.promote-icon,.kb-left-open-icon,.demote-btn"))
       return;
     const card = e.target.closest(".kanban-card");
     touchStartX = e.touches[0].clientX;
@@ -5775,7 +5909,7 @@ function attachListeners(boardEl, config, app, refresh) {
       return;
     if (boardEl.querySelector(".card-edit-input"))
       return;
-    if (e.target.closest("button,a,input,.promote-icon,.demote-btn"))
+    if (e.target.closest("button,a,input,.promote-icon,.kb-left-open-icon,.demote-btn"))
       return;
     const card = e.target.closest(".kanban-card");
     if (!card)
@@ -5935,28 +6069,36 @@ function attachListeners(boardEl, config, app, refresh) {
       return;
     const cards = Array.from(zone.querySelectorAll(".kanban-card")).sort((a, b) => parseInt(b.dataset.line, 10) - parseInt(a.dataset.line, 10));
     let count = 0;
-    let opened = 0;
+    let blocked = 0;
     for (const card of cards) {
       let subs = [];
       try {
         subs = JSON.parse(card.dataset.subs || "[]");
       } catch {
       }
-      const alreadyOpen = card.querySelector("details")?.open === true;
+      const filePath = card.dataset.file;
       const lineNum = parseInt(card.dataset.line, 10);
-      if (hasUnchecked(subs) && !alreadyOpen) {
-        pendingForceExpand.add(forceExpandKey(card.dataset.file, lineNum));
+      if (untrackedOpenSubtasks(subs, config).length > 0) {
+        pendingForceExpand.add(forceExpandKey(filePath, lineNum));
         card.querySelector("details")?.setAttribute("open", "");
-        opened++;
+        try {
+          const { lines } = await readFileLines(app, filePath);
+          const entry = entryAtLine(lines, filePath, config, lineNum);
+          if (entry)
+            leaveOpenMarks.add(leaveOpenKey(filePath, entry.item.text));
+        } catch (err) {
+          console.error("Marking a blocked card for 'leave open' failed:", err);
+        }
+        blocked++;
         continue;
       }
-      const archiveKey = forceExpandKey(card.dataset.file, lineNum);
+      const archiveKey = forceExpandKey(filePath, lineNum);
       pendingForceExpand.delete(archiveKey);
       if (currentlyExpandedKey === archiveKey)
         currentlyExpandedKey = null;
       const ok = await archiveToSection(
         app,
-        card.dataset.file,
+        filePath,
         lineNum,
         subs,
         config,
@@ -5965,15 +6107,54 @@ function attachListeners(boardEl, config, app, refresh) {
       if (ok)
         count++;
     }
-    if (count || opened) {
+    if (count || blocked) {
       const parts = [];
       if (count)
         parts.push(`Archived ${count} item${count === 1 ? "" : "s"}.`);
-      if (opened)
-        parts.push(`Opened ${opened} card${opened === 1 ? "" : "s"} with open subtasks.`);
+      if (blocked)
+        parts.push(`${blocked} card${blocked === 1 ? "" : "s"} with open subtasks can't be archived.`);
       new import_obsidian.Notice(parts.join(" "));
       refreshSoon();
     }
+  }
+  async function onLeaveOpenClick(e) {
+    const btn = e.target.closest(".kb-leave-open");
+    if (!btn)
+      return;
+    e.stopPropagation();
+    const card = btn.closest(".kanban-card");
+    if (!card)
+      return;
+    const filePath = card.dataset.file;
+    let subs = [];
+    try {
+      subs = JSON.parse(card.dataset.subs || "[]");
+    } catch {
+    }
+    const open = untrackedOpenSubtasks(subs, config);
+    if (!open.length)
+      return;
+    try {
+      const { tFile, lines } = await readFileLines(app, filePath);
+      let changed = false;
+      for (const sub of open) {
+        const idx = sub.line - 1;
+        if (idx < 0 || idx >= lines.length)
+          continue;
+        const parsed = parseTaskLine(lines[idx]);
+        if (parsed.checked !== false || parsed.leftOpen)
+          continue;
+        parsed.leftOpen = true;
+        lines[idx] = serializeTaskLine(parsed);
+        changed = true;
+      }
+      if (changed)
+        await writeFileLines(app, tFile, lines);
+    } catch (err) {
+      console.error("onLeaveOpenClick failed:", err);
+      return;
+    }
+    refresh();
   }
   function onObsidianLinkClick(e) {
     const anchor = e.target.closest("a");
@@ -6006,12 +6187,14 @@ function attachListeners(boardEl, config, app, refresh) {
   boardEl.addEventListener("mouseover", onMouseOver);
   boardEl.addEventListener("mouseout", onMouseOut);
   boardEl.addEventListener("click", onSubCheckClick);
+  boardEl.addEventListener("click", onLeaveOpenClick);
   boardEl.addEventListener("click", onDateLabelClick);
   boardEl.addEventListener("click", onTriggerLabelClick);
   boardEl.addEventListener("click", onParentLinkClick);
   boardEl.addEventListener("click", onCardClick);
   boardEl.addEventListener("click", onAddSubClick);
   boardEl.addEventListener("click", onPromoteClick);
+  boardEl.addEventListener("click", onLeftOpenIconClick);
   boardEl.addEventListener("click", onDemoteClick);
   boardEl.addEventListener("click", onTabClick);
   boardEl.addEventListener("click", onAddClick);
@@ -6042,12 +6225,14 @@ function attachListeners(boardEl, config, app, refresh) {
     boardEl.removeEventListener("mouseover", onMouseOver);
     boardEl.removeEventListener("mouseout", onMouseOut);
     boardEl.removeEventListener("click", onSubCheckClick);
+    boardEl.removeEventListener("click", onLeaveOpenClick);
     boardEl.removeEventListener("click", onDateLabelClick);
     boardEl.removeEventListener("click", onTriggerLabelClick);
     boardEl.removeEventListener("click", onParentLinkClick);
     boardEl.removeEventListener("click", onCardClick);
     boardEl.removeEventListener("click", onAddSubClick);
     boardEl.removeEventListener("click", onPromoteClick);
+    boardEl.removeEventListener("click", onLeftOpenIconClick);
     boardEl.removeEventListener("click", onDemoteClick);
     boardEl.removeEventListener("click", onTabClick);
     boardEl.removeEventListener("click", onAddClick);
@@ -6218,6 +6403,7 @@ var KanbanView = class extends import_obsidian2.ItemView {
     this.resizeObserver = null;
     this.listenerCleanup?.();
     this.popBoardScope();
+    clearLeaveOpenMarks();
   }
   // Called from action handlers (promote, demote, archive, drop) to force an immediate re-render.
   async refresh() {
@@ -7500,6 +7686,7 @@ var DEFAULT_SETTINGS = {
   dueColumn: "#due",
   laterColumn: "#later",
   recurrentColumn: "#recurrent",
+  leftOpenTag: "@left_open",
   maybeSomedayColumns: ["#maybesomeday"],
   newTaskInsert: "Tasks",
   parentPages: [],
@@ -7883,6 +8070,16 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
             await this.plugin.saveSettings();
           });
           this.bindDefaultOnEmpty(text, DEFAULT_SETTINGS.doneColumn, applyDoneColumn);
+        });
+        new import_obsidian4.Setting(box).setName("Left-open tag").setDesc(`Hidden "%% @\u2026 %%" marker that a Done card's "leave open" button adds to its open subtasks; marked subtasks no longer stop the card from being archived. Renaming it stops existing markers from being recognized.`).addText((text) => {
+          const applyLeftOpenTag = (value) => {
+            this.plugin.settings.leftOpenTag = value.trim();
+          };
+          text.setPlaceholder("@left_open").setValue(this.plugin.settings.leftOpenTag).onChange(async (value) => {
+            applyLeftOpenTag(value);
+            await this.plugin.saveSettings();
+          });
+          this.bindDefaultOnEmpty(text, DEFAULT_SETTINGS.leftOpenTag, applyLeftOpenTag);
         });
         hueSetting(box, "Done column color", "Falls back to Active/Non-active when unset.", () => s.hueDoneColumn, (v) => {
           s.hueDoneColumn = v;

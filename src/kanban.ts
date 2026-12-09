@@ -32,6 +32,9 @@ export interface KanbanConfig {
   normDue: string;
   normLater: string;
   normRecurrent: string;
+  // The "leave open" marker's name, lowercased and without "@" (see
+  // setLeftOpenName / TaskLine.leftOpen).
+  normLeftOpen: string;
   normMaybeSomeday: string[];
   normProject: string[];
   normActive: string[];
@@ -149,6 +152,8 @@ function resolveColumnColorHex(
 
 export function buildConfig(settings: KanbanSettings): KanbanConfig {
   const normKanban = settings.kanban.map(normalizeTag);
+  const normLeftOpen = normalizeLeftOpenName(settings.leftOpenTag);
+  setLeftOpenName(normLeftOpen);
   // There can be more than one Maybe Someday column (like Project columns).
   const normMaybeSomeday = (settings.maybeSomedayColumns || []).map(normalizeTag);
   // Maybe Someday can never be an Active column, regardless of what's typed into
@@ -215,6 +220,7 @@ export function buildConfig(settings: KanbanSettings): KanbanConfig {
     normLater: normalizeTag(settings.laterColumn),
     recurrentColumn: settings.recurrentColumn || "#recurrent",
     normRecurrent: normalizeTag(settings.recurrentColumn || "#recurrent"),
+    normLeftOpen,
     maybeSomedayColumns: settings.maybeSomedayColumns || [],
     normMaybeSomeday,
     normProject,
@@ -313,6 +319,35 @@ const isDeletedTag = (t: string) => normalizeTag(t) === normalizeTag(DELETED_TAG
 // done" button — see archiveCheckedSubtasks.
 const ARCHIVED_TAG = "#archived";
 
+// ─── LEFT OPEN ───────────────────────────────────────────────────────────────
+// "%% @left_open %%" (name configurable: settings.leftOpenTag) marks an open
+// subtask the user chose to leave open when retiring its Done card — the
+// card's "leave open" button stamps it (see onLeaveOpenClick), and a marked
+// subtask no longer blocks the card's archiving (see untrackedOpenSubtasks).
+// A "%% … %%" comment like the others so Obsidian's reading view never shows
+// it. Parsed into TaskLine.leftOpen and written back by serializeTaskLine —
+// any "%% … %%" comment parseTaskLine doesn't know is dropped on the next
+// write. parseTaskLine has no config, so the configured name lives here,
+// set by buildConfig on every config build.
+const DEFAULT_LEFT_OPEN_NAME = "left_open";
+let leftOpenName = DEFAULT_LEFT_OPEN_NAME;
+let leftOpenRe = /%%\s*@left_open\s*%%/i;
+
+// The setting's value as a bare marker name: "@left_open", "left_open" and
+// "%% @left_open %%" all become "left_open". Anything that isn't a plain
+// word (starting with a letter or "_", so it can't be mistaken for an
+// order comment's "%% @123 %%") falls back to the default.
+function normalizeLeftOpenName(raw: string | undefined): string {
+  const name = (raw || "").replace(/%%/g, "").trim().replace(/^[@#]+/, "").toLowerCase();
+  return /^[a-z_][\w-]*$/.test(name) ? name : DEFAULT_LEFT_OPEN_NAME;
+}
+
+function setLeftOpenName(name: string): void {
+  if (name === leftOpenName) return;
+  leftOpenName = name;
+  leftOpenRe = new RegExp(`%%\\s*@${name}\\s*%%`, "i");
+}
+
 // ─── UNCOUNTED (statistics exclusion) ────────────────────────────────────────
 // Two independent markers, both stamped as "%% @… %%" comments so Obsidian's
 // reading view never shows them (see TaskLine.uncounted/uncountedChildren):
@@ -380,6 +415,7 @@ interface TaskLine {
   dependsOn: ">" | "^" | null;                 // depends on preceding sibling / parent, or neither
   uncounted: boolean;                          // "%% @uncounted %%" comment
   uncountedChildren: boolean;                  // "%% @uncounted_children %%"/"%% @ucc %%" comment
+  leftOpen: boolean;                           // "%% @left_open %%" comment (name configurable, see LEFT OPEN)
 }
 
 function parseTaskLine(raw: string): TaskLine {
@@ -413,6 +449,7 @@ function parseTaskLine(raw: string): TaskLine {
   // same as this parse already tolerates the legacy order-comment letter).
   const uncounted = UNCOUNTED_RE.test(rest);
   const uncountedChildren = UNCOUNTED_CHILDREN_RE.test(rest);
+  const leftOpen = leftOpenRe.test(rest);
   rest = rest.replace(/\s*%%[\s\S]*?%%\s*/g, " ").trim();
 
   // Date annotation (@YYYY-MM-DD)
@@ -457,7 +494,7 @@ function parseTaskLine(raw: string): TaskLine {
   const tags = (rest.match(/(?<!\w)#\w+/g) || []);
   const text = rest.replace(/\s*(?<!\w)#\w+/g, "").trim();
 
-  return { indent, bullet, checked, text, tags, date, doneDate, createdDate, deletedDate, orderDigits, skipDate, color, dependsOn, uncounted, uncountedChildren };
+  return { indent, bullet, checked, text, tags, date, doneDate, createdDate, deletedDate, orderDigits, skipDate, color, dependsOn, uncounted, uncountedChildren, leftOpen };
 }
 
 function serializeTaskLine(t: TaskLine): string {
@@ -496,6 +533,9 @@ function serializeTaskLine(t: TaskLine): string {
   }
   if (t.uncountedChildren) {
     parts.push("%% @uncounted_children %%");
+  }
+  if (t.leftOpen) {
+    parts.push(`%% @${leftOpenName} %%`);
   }
 
   return t.indent + parts.join(" ");
@@ -1304,6 +1344,10 @@ function renderCheckbox(
     // renderSub never sets this, so a marker stays plain, unclickable text
     // there.
     depToggle?: { hasPredecessor: boolean };
+    // The subtask carries the left-open marker (see LEFT OPEN): a struck-
+    // through circle takes the promote triangle's place, and clicking it
+    // removes the marker again (see onLeftOpenIconClick).
+    leftOpen?: boolean;
   } = {}
 ): string {
   const {
@@ -1316,6 +1360,7 @@ function renderCheckbox(
     parentTag = null,
     parentDigits = null,
     depToggle,
+    leftOpen = false,
   } = opts;
 
   let content = text.trim();
@@ -1359,7 +1404,10 @@ function renderCheckbox(
   content = formatInlineEmphasis(content);
 
   const promoteHtml =
-    enablePromotion && isSub && subLine && parentTag && parentDigits !== null
+    leftOpen && isSub && subLine
+      ? `<span class="kb-left-open-icon" title="Left open — click to remove the mark" style="margin-left:6px;font-size:1.2em;cursor:pointer;color:var(--kb-accent);"
+           data-line="${subLine}">&#8856;</span>`
+    : enablePromotion && isSub && subLine && parentTag && parentDigits !== null
       ? `<span class="promote-icon" style="margin-left:6px;font-size:1.2em;cursor:pointer;color:var(--kb-accent);"
            data-line="${subLine}" data-parent-tag="${parentTag}" data-parent-digits="${parentDigits}">&#9655</span>`
       : promoted && isSub
@@ -1388,14 +1436,32 @@ const fileLineCache = new Map<string, { mtime: number; lines: string[] }>();
 // to invalidate it — only file content does, same as fileLineCache above.
 const fileEntryCache = new Map<string, { mtime: number; entries: any[] }>();
 
-// Cards a system action (drop into Done with open subtasks, an archive
-// warning, a promoted subtask) wants rendered open on the very next board
+// Cards a system action (an Archive press refusing a card with open
+// subtasks, a promoted subtask) wants rendered open on the very next board
 // build, without writing anything to the file — see collectItems/buildBoard.
 // Peeked (not removed) by collectItems, since it can run several times per
 // build; consumed once, by buildBoard, against the build's final item list.
 const pendingForceExpand = new Set<string>();
 function forceExpandKey(filePath: string, line: number): string {
   return `${filePath}:${line}`;
+}
+
+// Done cards an Archive press refused because of open subtasks (see
+// onArchiveClick): each shows a "leave open" button in place of its expand
+// triangle (see createCardHTML). Session-only, never written to the file.
+// Keyed by the card's own line text rather than its line number, since
+// archiving other cards in the same file during that very press shifts line
+// numbers but not text — minus its "%% … %%" comments, which the board itself
+// rewrites (order digits, created-date backfill). Pruned by buildBoard once a
+// card is no longer a blocked Done card, and cleared when the board closes
+// (clearLeaveOpenMarks).
+const leaveOpenMarks = new Set<string>();
+function leaveOpenKey(filePath: string, cardText: string): string {
+  return `${filePath}\n${cardText.replace(/\s*%%[\s\S]*?%%\s*/g, " ").trim()}`;
+}
+
+export function clearLeaveOpenMarks(): void {
+  leaveOpenMarks.clear();
 }
 
 // The single card the user last opened by hand (session-only, tracked by the
@@ -1885,6 +1951,8 @@ async function moveToColumn(
       const n = new Date();
       const todayStr = `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}-${String(n.getDate()).padStart(2,"0")}`;
       parsed.doneDate = todayStr;
+      // Done work isn't "left open" any more (see LEFT OPEN).
+      parsed.leftOpen = false;
       // A card landing in Done without a created date (e.g. dragged straight
       // there from Recurrent/Maybe Someday, where it's deliberately kept
       // undated) would otherwise sit with a Done tag and no @created stamp
@@ -1940,9 +2008,11 @@ async function moveToColumn(
 // as its own card carries the Done tag; that tag is dropped too, or it would
 // sit unchecked in the Done column. The created-date is stripped off any line
 // that isn't its own card (no kanban tag of its own) — it's parked in
-// Recurrent with its card, not open work. Returns whether anything changed.
+// Recurrent with its card, not open work — and a left-open marker is cleared.
+// Returns whether anything changed.
 function resetSubLineForRecurrence(parsed: TaskLine, rawLine: string, config: KanbanConfig): boolean {
   let changed = false;
+  let droppedDoneTag = false;
   if (parsed.checked === true) {
     const repeatSpec = extractRepeatSpec(rawLine);
     if (repeatSpec) {
@@ -1951,12 +2021,25 @@ function resetSubLineForRecurrence(parsed: TaskLine, rawLine: string, config: Ka
     }
     parsed.checked = false;
     parsed.doneDate = null;
+    const before = parsed.tags.length;
     parsed.tags = parsed.tags.filter((t) => normalizeTag(t) !== config.normDone);
+    droppedDoneTag = parsed.tags.length !== before;
     changed = true;
   }
   const hasOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
+  // Its order digits placed it within the Done column; a line that just lost
+  // that tag (and has no other) is a plain subtask again.
+  if (droppedDoneTag && !hasOwnKanbanTag && parsed.orderDigits !== null) {
+    parsed.orderDigits = null;
+  }
   if (!hasOwnKanbanTag && parsed.createdDate) {
     parsed.createdDate = null;
+    changed = true;
+  }
+  // "Left open" was a decision about the occurrence that just finished; the
+  // next one starts with a clean checklist (see LEFT OPEN).
+  if (parsed.leftOpen) {
+    parsed.leftOpen = false;
     changed = true;
   }
   return changed;
@@ -2326,17 +2409,21 @@ async function archiveToSection(
       // kanban tag is a "promoted" card in its own right (rendered as its own
       // board card), not a plain part of this one.
       const hadOwnKanbanTag = parsed.tags.some((t) => config.normKanban.includes(normalizeTag(t)));
-      // A promoted subtask (own kanban tag) under a recurring parent that is
-      // cycling back to Recurrent keeps its tag, so it stays its own live
-      // card instead of silently vanishing from the board. Only plain
+      // A promoted subtask (own kanban tag) keeps its tag — and its order
+      // within that tag's column — so it stays its own live card instead of
+      // silently vanishing from the board along with this one: whenever it's
+      // still open, and, under a recurring parent cycling back to Recurrent,
+      // even when completed (it's then reset with the card, see
+      // resetSubLineForRecurrence). In that recurring case only plain
       // (non-@recurrent) subtasks qualify; a recurrent one still has its tag
-      // stripped (see the phantom-card note below).
-      const keepOwnTag = !isMain && hasRecurrentInBlock && hadOwnKanbanTag &&
-        !(config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent));
+      // stripped and is re-armed below (see the phantom-card note there).
+      const isRecurringLine = !!config.normRecurrent && hasRecurrentAnnotation(lines[idx], config.normRecurrent);
+      const keepOwnTag = !isMain && hadOwnKanbanTag &&
+        (hasRecurrentInBlock ? !isRecurringLine : parsed.checked !== true);
       if (!keepOwnTag) {
         parsed.tags = parsed.tags.filter((t) => !config.normKanban.includes(normalizeTag(t)));
+        parsed.orderDigits = null;
       }
-      parsed.orderDigits = null;
       const repeatSpec = extractRepeatSpec(lines[idx]);
       // Re-arm this line on archive when it's "@recurrent" AND either a
       // top-level card (any trigger kind) or it carries its own "@repeat:N<unit>"
@@ -2435,6 +2522,29 @@ async function archiveToSection(
       if (doneIdx >= 0) mainParsed.tags[doneIdx] = ARCHIVED_TAG;
       else if (!mainParsed.tags.some((t) => normalizeTag(t) === archivedNorm)) mainParsed.tags.push(ARCHIVED_TAG);
       lines[mainIdx] = serializeTaskLine(mainParsed);
+      // Not only the card: every checkbox subtask that isn't its own card is
+      // archived with it — stamped "#archived" as well (hidden on the board
+      // and out of every count, see isArchivedItem), open ones left open
+      // included (see LEFT OPEN). A subtask that is its own card kept its tag
+      // above (archiveLine's keepOwnTag) and stays a live card, along with
+      // everything beneath it, which belongs to that card. Deleted and
+      // already-archived branches are put away already; plain notes (no
+      // checkbox) aren't tasks and are only walked through.
+      const archiveSubtasks = (subs: any[]) => {
+        for (const sub of subs ?? []) {
+          const idx = sub.line - 1;
+          if (idx < 0 || idx >= lines.length) continue;
+          const parsed = parseTaskLine(lines[idx]);
+          if (parsed.tags.some(isDeletedTag) || parsed.tags.some(isArchivedTag)) continue;
+          if (parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban))) continue;
+          if (parsed.checked !== null) {
+            parsed.tags.push(ARCHIVED_TAG);
+            lines[idx] = serializeTaskLine(parsed);
+          }
+          archiveSubtasks(sub.subs);
+        }
+      };
+      archiveSubtasks(subLines);
     } else if (_isTopLevel && !hasRecurrentInBlock) {
       // Move the whole card + its descendants into a collapsible "Archived"
       // callout at the end of the document, creating it if needed. The "-"
@@ -4916,6 +5026,7 @@ function wireSubtaskTree(
       if (parsed.checked) {
         const n = new Date();
         parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+        parsed.leftOpen = false; // checked work isn't "left open" any more (see LEFT OPEN)
       } else {
         parsed.doneDate = null;
       }
@@ -5469,6 +5580,34 @@ function hasUnchecked(subs: any[]): boolean {
   return false;
 }
 
+// Open work tracked nowhere but on this card: every unchecked checkbox
+// descendant that isn't its own card (no kanban tag of its own), isn't
+// nested inside a subtask that is (that card tracks it), and hasn't been
+// marked left open (see LEFT OPEN). Deleted/archived branches don't count.
+// A Done card with any of these can't be archived (see onArchiveClick); its
+// "leave open" button marks exactly these (onLeaveOpenClick). A left-open
+// subtask's own children are still checked: open work added under it later
+// blocks again.
+function untrackedOpenSubtasks(subs: any[], config: KanbanConfig): any[] {
+  const found: any[] = [];
+  const walk = (list: any[]) => {
+    for (const s of list ?? []) {
+      if (isDeletedItem(s) || isArchivedItem(s)) continue;
+      if ((s.tags ?? []).some((t: string) => matchesKanbanTag(t, config.normKanban))) continue;
+      if (isCheckboxItem(s) && !isCheckedItem(s) && !leftOpenRe.test(s.text ?? "")) found.push(s);
+      if (s.subs?.length) walk(s.subs);
+    }
+  };
+  walk(subs);
+  return found;
+}
+
+// A Done card that untrackedOpenSubtasks keeps from being archived.
+function isArchiveBlocked(item: any, config: KanbanConfig): boolean {
+  return item.item.tags.some((t: string) => normalizeTag(t) === config.normDone) &&
+    untrackedOpenSubtasks(item.item.subs, config).length > 0;
+}
+
 // ─── CARD HTML ────────────────────────────────────────────────────────────────
 
 // Sized in em so it always tracks the font-size of whatever row it's dropped
@@ -5618,11 +5757,17 @@ function createCardHTML(
 
   // Red: only in project columns — has unchecked checkboxes, none in an active column, and not all deferred to Later/Recurrent.
   const isProjectColumn  = config.normProject.includes(currentNorm);
-  // Red: in the Done column — a "done" card still has an unchecked subtask.
+  // Red: in the Done column — a "done" card still has open work tracked
+  // nowhere else, so it can't be archived (see untrackedOpenSubtasks).
   const isDoneColumn     = currentNorm === config.normDone;
+  const archiveBlocked   = isDoneColumn && untrackedOpenSubtasks(item.item.subs, config).length > 0;
   const hasUnmanagedWork = (isProjectColumn && hasUnchecked(item.item.subs)
     && !hasActiveKanban(item.item.subs) && !allUncheckedInLaterOrRecurrent(item.item.subs))
-    || (isDoneColumn && hasUnchecked(item.item.subs));
+    || archiveBlocked;
+  // An Archive press refused this card (see leaveOpenMarks): a "leave open"
+  // button joins the title row, left of the expand triangle, shown only
+  // while the card is expanded.
+  const showLeaveOpen = archiveBlocked && leaveOpenMarks.has(leaveOpenKey(item.filePath, item.item.text));
 
   function renderSub(sub: any, depth: number): string {
     const parentTag =
@@ -5655,6 +5800,7 @@ function createCardHTML(
       subLine: sub.line,
       parentTag,
       parentDigits: item.digits,
+      leftOpen: hasCheckbox && !isChecked && !alreadyTagged && leftOpenRe.test(sub.text),
     });
     const subLastLine = maxSubLine(sub.subs) || sub.line;
     const subStyle = `margin:4px 0;line-height:1.5;${
@@ -5713,13 +5859,27 @@ function createCardHTML(
     config.fontSizeCardTitle ? `font-size:${config.fontSizeCardTitle};` : ""
   }`;
 
+  // The "leave open" button sits beside .card-title, not inside it: the
+  // title's inline onclick toggles <details> before any delegated board
+  // handler could stop the click. Placed just left of the expand triangle
+  // and styled after the Done column's Archive button (see
+  // buildColumnHeader). It and its wider title spacer only apply while the
+  // card is expanded — the .kb-leave-open / .kb-leave-open-spacer rules in
+  // buildColorCSS switch them on via :has(details[open]); collapsed, the
+  // button is hidden and the spacer keeps the triangle's usual 18px.
+  const leaveOpenBtn = `<button class="kb-leave-open" title="Mark the open subtasks as left open, so this card can be archived" style="position:absolute;top:4px;right:24px;height:24px;padding:0 8px;border-radius:12px;border:1px solid var(--background-modifier-border);background:none;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:0.75em;white-space:nowrap;color:inherit;">leave open</button>`;
+  const titleSpacer = showLeaveOpen
+    ? `<span aria-hidden="true" class="kb-leave-open-spacer" style="float:right;width:18px;height:${TITLE_LINE_H}em;"></span>`
+    : iconSpacer(18);
+
   const bodyHTML = hasSubs
     ? `<div style="position:relative;">
          <div class="card-title" style="${titleStyle}cursor:pointer;"
               onclick="this.closest('.kanban-card').querySelector('details').toggleAttribute('open')">
-           ${iconSpacer(18)}${mainContent}
+           ${titleSpacer}${mainContent}
            <span class="kb-expand-arrow" style="position:absolute;top:6px;right:2px;font-size:1.1em;line-height:1;color:var(--kb-accent);user-select:none;">${isExpanded ? "▲" : "▼"}</span>
          </div>
+         ${showLeaveOpen ? leaveOpenBtn : ""}
          <details ${isExpanded ? "open" : ""} style="margin:4px 0 0 0;">
            <summary style="display:none;"></summary>
            <div style="padding-left:8px;">${renderSubTree(item.item.subs)}</div>
@@ -5767,7 +5927,7 @@ function createCardHTML(
     data-raw="${rawText.replace(/"/g, "&quot;")}"
     data-digits="${item.digits || ""}"
     data-tags='${JSON.stringify(item.item.tags).replace(/'/g, "&#39;")}'
-    data-subs='${JSON.stringify(item.item.subs.map((s: any) => ({ line: s.line, text: s.text, subs: s.subs || [] }))).replace(/'/g, "&#39;")}'
+    data-subs='${JSON.stringify(item.item.subs.map((s: any) => ({ line: s.line, text: s.text, tags: s.tags || [], subs: s.subs || [] }))).replace(/'/g, "&#39;")}'
     data-is-promoted="${item.isPromoted || false}"
     data-color="${cardColor || ""}"
     style="padding:10px 14px;margin:8px 0;border-radius:10px;background:var(--kb-card-bg);color:var(--kb-text);
@@ -5951,6 +6111,9 @@ export function buildColorCSS(config: KanbanConfig): string {
     #kanban-wrapper [data-col-norm]{background:var(--kb-col-bg);color:var(--kb-text);}
     #kanban-wrapper [data-col-norm][data-col-active="1"]{background:var(--kb-accent);color:var(--text-on-accent);font-weight:600;}
     #kanban-wrapper .kanban-card,.card-title{color:var(--kb-text);}
+    #kanban-wrapper .kanban-card .kb-leave-open{display:none!important;}
+    #kanban-wrapper .kanban-card:has(details[open]) .kb-leave-open{display:flex!important;}
+    #kanban-wrapper .kanban-card:has(details[open]) .kb-leave-open-spacer{width:106px!important;}
     ${perColRules}
     #kanban-wrapper [data-col-container][data-col-overlimit="1"]{background:${overLimit}!important;}
     #kanban-wrapper [data-col-container][data-col-overlimit="1"] h4,
@@ -6020,7 +6183,10 @@ async function tagUntaggedRecurrentCards(app: App, paths: string[], config: Kanb
 // permanently stuck with no done-date at all, since nothing would ever
 // revisit it. The date backfill now runs unconditionally on any checked,
 // undated line, matching stampMissingCreatedDates' own "if we don't know,
-// stamp with today" precedent.
+// stamp with today" precedent. (c) A left-open marker (see LEFT OPEN) is
+// dropped from any checkbox line that is checked or carries the done tag —
+// done work isn't left open — whichever route checked it or moved it there,
+// hand-edits included.
 export async function moveCheckedCardsToDone(app: App, paths: string[], config: KanbanConfig): Promise<void> {
   if (!config.normDone) return;
   for (const filePath of paths) {
@@ -6030,11 +6196,21 @@ export async function moveCheckedCardsToDone(app: App, paths: string[], config: 
     let changed = false;
     for (let i = 0; i < lines.length; i++) {
       const parsed = parseTaskLine(lines[i]);
+      const alreadyDone = parsed.tags.some((t) => normalizeTag(t) === config.normDone);
+      if (parsed.checked === false && alreadyDone && parsed.leftOpen) {
+        parsed.leftOpen = false;
+        lines[i] = serializeTaskLine(parsed);
+        changed = true;
+        continue;
+      }
       if (parsed.checked !== true) continue;
 
       let lineChanged = false;
+      if (parsed.leftOpen) {
+        parsed.leftOpen = false;
+        lineChanged = true;
+      }
       const hasOwnKanbanTag = parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban));
-      const alreadyDone = parsed.tags.some((t) => normalizeTag(t) === config.normDone);
       if (hasOwnKanbanTag && !alreadyDone) {
         parsed.tags = parsed.tags.filter((t) => !matchesKanbanTag(t, config.normKanban));
         parsed.tags.push(config.doneColumn);
@@ -6538,6 +6714,18 @@ export async function buildBoard(
   // flags against this final list (collectItems only peeked them, since it
   // may have run several times above while items was still being resolved).
   for (const i of items) pendingForceExpand.delete(forceExpandKey(i.filePath, i.item.line));
+
+  // A "leave open" mark only lasts while its card is still a blocked Done
+  // card — once its open subtasks are checked, marked left open or moved
+  // onto cards of their own (or the card leaves Done), the triangle returns.
+  if (leaveOpenMarks.size) {
+    const stillBlocked = new Set(
+      items.filter((i) => isArchiveBlocked(i, config)).map((i) => leaveOpenKey(i.filePath, i.item.text))
+    );
+    for (const key of Array.from(leaveOpenMarks)) {
+      if (!stillBlocked.has(key)) leaveOpenMarks.delete(key);
+    }
+  }
 
   const columns = groupByColumns(items, config);
   await assignInitialOrders(app, columns, config);
@@ -7141,15 +7329,15 @@ export function attachListeners(
   }
 
   // True for a click on anything inside the card that already has its own
-  // effect — a checkbox, a date/trigger label, promote/demote, the add-sub
-  // "+" button, or (only when present — see the hasSubs branch of
+  // effect — a checkbox, a date/trigger label, promote/demote, the left-open
+  // icon, the add-sub "+" button, or (only when present — see the hasSubs branch of
   // createCardNode) the title's own expand/collapse toggle. Several of these
   // handlers are registered on boardEl *after* onCardClick and only call
   // stopPropagation (not stopImmediatePropagation), which doesn't stop a
   // same-element listener that already ran — so onCardClick has to opt
   // itself out explicitly rather than rely on those handlers to suppress it.
   const hasOwnClickEffect = (target: Element): boolean => {
-    if (target.closest("a,button,.promote-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check,.kb-add-sub")) {
+    if (target.closest("a,button,.promote-icon,.kb-left-open-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check,.kb-add-sub")) {
       return true;
     }
     const titleDiv = target.closest(".card-title") as HTMLElement | null;
@@ -7316,12 +7504,10 @@ export function attachListeners(
         }
       );
     } else {
-      // A card moved to Done that still has open subtasks shouldn't land
-      // collapsed — open it so the unchecked work is visible (it also gets
-      // the Done-column "unmanaged work" highlight, see hasUnmanagedWork).
-      // The force-expand is a session-only flag, not written to the file —
-      // see pendingForceExpand.
-      const openOnDone = isDone && hasUnchecked(card.subs);
+      // A card moved to Done with open subtasks is not expanded here — only
+      // an Archive press does that (see onArchiveClick); until then the red
+      // Done-column "unmanaged work" highlight (see hasUnmanagedWork) is what
+      // flags it.
       const ok = await moveToColumn(
         app,
         card.filePath,
@@ -7335,10 +7521,7 @@ export function attachListeners(
         null,
         wasLater
       );
-      if (ok) {
-        if (openOnDone) pendingForceExpand.add(forceExpandKey(card.filePath, card.lineNum));
-        refreshSoon();
-      }
+      if (ok) refreshSoon();
     }
     currentInsertIndex = -1;
   }
@@ -7361,6 +7544,7 @@ export function attachListeners(
     if (parsed.checked) {
       const n = new Date();
       parsed.doneDate = `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}-${String(n.getDate()).padStart(2,"0")}`;
+      parsed.leftOpen = false; // checked work isn't "left open" any more (see LEFT OPEN)
     } else {
       parsed.doneDate = null;
     }
@@ -7437,6 +7621,35 @@ export function attachListeners(
     );
   }
 
+  // ── Left-open icon (see LEFT OPEN) ──
+  // The struck-through circle on a left-open subtask: removes the marker, so
+  // the subtask is plain open work again (the promote triangle comes back,
+  // and it blocks its Done card's archiving again — see
+  // untrackedOpenSubtasks).
+  async function onLeftOpenIconClick(e: Event) {
+    const icon = (e.target as Element).closest(".kb-left-open-icon") as HTMLElement | null;
+    if (!icon) return;
+    e.stopPropagation();
+    const card = icon.closest(".kanban-card") as HTMLElement | null;
+    if (!card) return;
+    const filePath = card.dataset.file!;
+    const lineNum = parseInt(icon.dataset.line!, 10);
+    if (!filePath || isNaN(lineNum) || lineNum < 1) return;
+    try {
+      const { tFile, lines } = await readFileLines(app, filePath);
+      if (lineNum > lines.length) return;
+      const parsed = parseTaskLine(lines[lineNum - 1]);
+      if (!parsed.leftOpen) return;
+      parsed.leftOpen = false;
+      lines[lineNum - 1] = serializeTaskLine(parsed);
+      await writeFileLines(app, tFile, lines);
+    } catch (err) {
+      console.error("onLeftOpenIconClick failed:", err);
+      return;
+    }
+    refresh();
+  }
+
   async function onDemoteClick(e: Event) {
     const btn = (e.target as Element).closest(".demote-btn") as HTMLElement | null;
     if (!btn) return;
@@ -7504,7 +7717,7 @@ export function attachListeners(
   async function onDblClick(e: MouseEvent) {
     const card = (e.target as Element).closest(".kanban-card") as HTMLElement | null;
     if (!card) return;
-    if ((e.target as Element).closest("a,button,.promote-icon,.demote-btn,.kb-date-label,.kb-trigger-label")) return;
+    if ((e.target as Element).closest("a,button,.promote-icon,.kb-left-open-icon,.demote-btn,.kb-date-label,.kb-trigger-label")) return;
 
     const titleDiv = (e.target as Element).closest(".card-title") as HTMLElement | null;
     if (titleDiv) {
@@ -7628,7 +7841,7 @@ export function attachListeners(
 
   // ── Inline subtask text editing ──
   async function onSubDblClick(e: MouseEvent) {
-    if ((e.target as Element).closest("a,button,.promote-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check")) return;
+    if ((e.target as Element).closest("a,button,.promote-icon,.kb-left-open-icon,.demote-btn,.kb-date-label,.kb-trigger-label,.kb-sub-check")) return;
     const subRow = (e.target as Element).closest(".kb-sub-row") as HTMLElement | null;
     if (!subRow) return;
     const card = subRow.closest(".kanban-card") as HTMLElement | null;
@@ -7974,7 +8187,7 @@ export function attachListeners(
       return;
     }
     if (boardEl.querySelector(".card-edit-input")) return;
-    if ((e.target as Element).closest("button,a,input,textarea,.promote-icon,.demote-btn")) return;
+    if ((e.target as Element).closest("button,a,input,textarea,.promote-icon,.kb-left-open-icon,.demote-btn")) return;
 
     const card = (e.target as Element).closest(".kanban-card") as HTMLElement | null;
     touchStartX = e.touches[0].clientX;
@@ -8115,7 +8328,7 @@ export function attachListeners(
   function onMouseDown(e: MouseEvent) {
     if (e.button !== 0) return;
     if (boardEl.querySelector(".card-edit-input")) return;
-    if ((e.target as Element).closest("button,a,input,.promote-icon,.demote-btn")) return;
+    if ((e.target as Element).closest("button,a,input,.promote-icon,.kb-left-open-icon,.demote-btn")) return;
     const card = (e.target as Element).closest(".kanban-card") as HTMLElement | null;
     if (!card) return;
     mouseCard = card;
@@ -8289,32 +8502,43 @@ export function attachListeners(
       .sort((a, b) => parseInt(b.dataset.line!, 10) - parseInt(a.dataset.line!, 10));
 
     let count = 0;
-    let opened = 0;
+    let blocked = 0;
     for (const card of cards) {
       let subs: any[] = [];
       try { subs = JSON.parse(card.dataset.subs || "[]"); } catch { /* ignore malformed subs */ }
 
-      // A card with open (unchecked) subtasks shouldn't be archived silently —
-      // expand it instead so the open work is visible. Once the user has
-      // already opened it (acknowledging the open subtasks), archive anyway.
-      // The force-expand is a session-only flag so it survives the refresh
-      // between this click and the next one, without writing to the file —
-      // see pendingForceExpand.
-      const alreadyOpen = card.querySelector("details")?.open === true;
+      // A card with open subtasks tracked nowhere else (see
+      // untrackedOpenSubtasks) is never archived, however often Archive is
+      // pressed: it's expanded instead so the open work is visible, and its
+      // expand triangle gives way to a "leave open" button (leaveOpenMarks,
+      // onLeaveOpenClick) — those subtasks have to be checked, moved onto
+      // cards of their own, or marked left open first. The force-expand is a
+      // session-only flag so it survives the refresh after this click,
+      // without writing to the file — see pendingForceExpand.
+      const filePath = card.dataset.file!;
       const lineNum = parseInt(card.dataset.line!, 10);
-      if (hasUnchecked(subs) && !alreadyOpen) {
-        pendingForceExpand.add(forceExpandKey(card.dataset.file!, lineNum));
+      if (untrackedOpenSubtasks(subs, config).length > 0) {
+        pendingForceExpand.add(forceExpandKey(filePath, lineNum));
         card.querySelector("details")?.setAttribute("open", "");
-        opened++;
+        // Cards are processed bottom-to-top, so nothing above this one has
+        // moved yet and its line number still points at its own line.
+        try {
+          const { lines } = await readFileLines(app, filePath);
+          const entry = entryAtLine(lines, filePath, config, lineNum);
+          if (entry) leaveOpenMarks.add(leaveOpenKey(filePath, entry.item.text));
+        } catch (err) {
+          console.error("Marking a blocked card for 'leave open' failed:", err);
+        }
+        blocked++;
         continue;
       }
 
-      const archiveKey = forceExpandKey(card.dataset.file!, lineNum);
+      const archiveKey = forceExpandKey(filePath, lineNum);
       pendingForceExpand.delete(archiveKey);
       if (currentlyExpandedKey === archiveKey) currentlyExpandedKey = null;
       const ok = await archiveToSection(
         app,
-        card.dataset.file!,
+        filePath,
         lineNum,
         subs,
         config,
@@ -8322,13 +8546,51 @@ export function attachListeners(
       );
       if (ok) count++;
     }
-    if (count || opened) {
+    if (count || blocked) {
       const parts: string[] = [];
       if (count) parts.push(`Archived ${count} item${count === 1 ? "" : "s"}.`);
-      if (opened) parts.push(`Opened ${opened} card${opened === 1 ? "" : "s"} with open subtasks.`);
+      if (blocked) parts.push(`${blocked} card${blocked === 1 ? "" : "s"} with open subtasks can't be archived.`);
       new Notice(parts.join(" "));
       refreshSoon();
     }
+  }
+
+  // ── "leave open" button (see leaveOpenMarks) ──
+  // Marks every open subtask that keeps this Done card from being archived
+  // (untrackedOpenSubtasks) as left open, in a single write. The marker is a
+  // hidden "%% @left_open %%" comment (see LEFT OPEN), so the card archives
+  // on the next Archive press with those subtasks still open in the
+  // document. The button itself disappears on the refresh, once the card is
+  // no longer blocked (see buildBoard's leaveOpenMarks prune).
+  async function onLeaveOpenClick(e: Event) {
+    const btn = (e.target as Element).closest(".kb-leave-open") as HTMLElement | null;
+    if (!btn) return;
+    e.stopPropagation();
+    const card = btn.closest(".kanban-card") as HTMLElement | null;
+    if (!card) return;
+    const filePath = card.dataset.file!;
+    let subs: any[] = [];
+    try { subs = JSON.parse(card.dataset.subs || "[]"); } catch { /* ignore malformed subs */ }
+    const open = untrackedOpenSubtasks(subs, config);
+    if (!open.length) return;
+    try {
+      const { tFile, lines } = await readFileLines(app, filePath);
+      let changed = false;
+      for (const sub of open) {
+        const idx = sub.line - 1;
+        if (idx < 0 || idx >= lines.length) continue;
+        const parsed = parseTaskLine(lines[idx]);
+        if (parsed.checked !== false || parsed.leftOpen) continue;
+        parsed.leftOpen = true;
+        lines[idx] = serializeTaskLine(parsed);
+        changed = true;
+      }
+      if (changed) await writeFileLines(app, tFile, lines);
+    } catch (err) {
+      console.error("onLeaveOpenClick failed:", err);
+      return;
+    }
+    refresh();
   }
 
   // Intercept obsidian:// links so they open via the API instead of triggering
@@ -8360,12 +8622,14 @@ export function attachListeners(
   boardEl.addEventListener("mouseover", onMouseOver);
   boardEl.addEventListener("mouseout", onMouseOut);
   boardEl.addEventListener("click", onSubCheckClick);
+  boardEl.addEventListener("click", onLeaveOpenClick);
   boardEl.addEventListener("click", onDateLabelClick);
   boardEl.addEventListener("click", onTriggerLabelClick);
   boardEl.addEventListener("click", onParentLinkClick);
   boardEl.addEventListener("click", onCardClick);
   boardEl.addEventListener("click", onAddSubClick);
   boardEl.addEventListener("click", onPromoteClick);
+  boardEl.addEventListener("click", onLeftOpenIconClick);
   boardEl.addEventListener("click", onDemoteClick);
   boardEl.addEventListener("click", onTabClick);
   boardEl.addEventListener("click", onAddClick);
@@ -8401,12 +8665,14 @@ export function attachListeners(
     boardEl.removeEventListener("mouseover", onMouseOver);
     boardEl.removeEventListener("mouseout", onMouseOut);
     boardEl.removeEventListener("click", onSubCheckClick);
+    boardEl.removeEventListener("click", onLeaveOpenClick);
     boardEl.removeEventListener("click", onDateLabelClick);
     boardEl.removeEventListener("click", onTriggerLabelClick);
     boardEl.removeEventListener("click", onParentLinkClick);
     boardEl.removeEventListener("click", onCardClick);
     boardEl.removeEventListener("click", onAddSubClick);
     boardEl.removeEventListener("click", onPromoteClick);
+    boardEl.removeEventListener("click", onLeftOpenIconClick);
     boardEl.removeEventListener("click", onDemoteClick);
     boardEl.removeEventListener("click", onTabClick);
     boardEl.removeEventListener("click", onAddClick);

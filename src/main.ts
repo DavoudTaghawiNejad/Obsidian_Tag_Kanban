@@ -10,6 +10,9 @@ export interface KanbanSettings {
   dueColumn: string;
   laterColumn: string;
   recurrentColumn: string;
+  // Name of the "%% @… %%" marker a Done card's "leave open" button stamps on
+  // its open subtasks, so they no longer stop the card from being archived.
+  leftOpenTag: string;
   maybeSomedayColumns: string[];
   newTaskInsert: string;
   parentPages: string[];
@@ -178,6 +181,7 @@ export const DEFAULT_SETTINGS: KanbanSettings = {
   dueColumn: "#due",
   laterColumn: "#later",
   recurrentColumn: "#recurrent",
+  leftOpenTag: "@left_open",
   maybeSomedayColumns: ["#maybesomeday"],
   newTaskInsert: "Tasks",
   parentPages: [],
@@ -685,6 +689,20 @@ class KanbanSettingTab extends PluginSettingTab {
               await this.plugin.saveSettings();
             });
           this.bindDefaultOnEmpty(text, DEFAULT_SETTINGS.doneColumn, applyDoneColumn);
+        });
+      new Setting(box)
+        .setName("Left-open tag")
+        .setDesc("Hidden \"%% @… %%\" marker that a Done card's \"leave open\" button adds to its open subtasks; marked subtasks no longer stop the card from being archived. Renaming it stops existing markers from being recognized.")
+        .addText((text) => {
+          const applyLeftOpenTag = (value: string) => { this.plugin.settings.leftOpenTag = value.trim(); };
+          text
+            .setPlaceholder("@left_open")
+            .setValue(this.plugin.settings.leftOpenTag)
+            .onChange(async (value) => {
+              applyLeftOpenTag(value);
+              await this.plugin.saveSettings();
+            });
+          this.bindDefaultOnEmpty(text, DEFAULT_SETTINGS.leftOpenTag, applyLeftOpenTag);
         });
       hueSetting(box, "Done column color", "Falls back to Active/Non-active when unset.", () => s.hueDoneColumn, (v) => { s.hueDoneColumn = v; }, s.colorLightness, { nullable: true });
     });

@@ -10,6 +10,7 @@ import {
   expireLastExpandedIfStale,
   collapseAllCards,
   clearAllFiltering,
+  clearLeaveOpenMarks,
 } from "./kanban";
 
 export const VIEW_TYPE_KANBAN = "kanban-board-view";
@@ -199,6 +200,8 @@ export class KanbanView extends ItemView {
     this.resizeObserver = null;
     this.listenerCleanup?.();
     this.popBoardScope();
+    // "leave open" buttons only last for this board session.
+    clearLeaveOpenMarks();
   }
 
   // Called from action handlers (promote, demote, archive, drop) to force an immediate re-render.
