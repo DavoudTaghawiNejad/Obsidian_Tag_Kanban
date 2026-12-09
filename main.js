@@ -4853,6 +4853,82 @@ async function buildBoard(app, containerEl, config, savedActiveCol) {
   }
   statusEl.textContent = `Found: ${items.length} items`;
 }
+var LETTER_SPELLINGS = {
+  "\xE4": ["a", "ae", "e"],
+  "\xF6": ["o", "oe"],
+  "\xFC": ["u", "ue"],
+  "\xDF": ["ss", "s"],
+  "\xE5": ["a", "aa"],
+  "\xE6": ["ae", "a", "e"],
+  "\xF8": ["o", "oe"],
+  "\u0153": ["oe", "o"],
+  "\u0142": ["l"],
+  "\u0111": ["d"],
+  "\xF0": ["d"],
+  "\xFE": ["th"],
+  "\u0131": ["i"]
+};
+function letterSpellings(ch) {
+  return LETTER_SPELLINGS[ch] ?? [ch.normalize("NFD").replace(/[̀-ͯ]/g, "")];
+}
+function foldFilterQuery(query) {
+  let folded = "";
+  for (const ch of query.toLowerCase().replace(/\s+/g, "").normalize("NFC"))
+    folded += letterSpellings(ch)[0];
+  return folded;
+}
+function spellingGraph(text) {
+  const edges = [[]];
+  let from = 0;
+  for (const ch of text.normalize("NFC")) {
+    const spellings = letterSpellings(ch).filter((s) => s !== "");
+    if (spellings.length === 0)
+      continue;
+    const lastSteps = [];
+    for (const spelling of spellings) {
+      const chars = Array.from(spelling);
+      let at = from;
+      for (const c of chars.slice(0, -1)) {
+        const next = edges.push([]) - 1;
+        edges[at].push([c, next]);
+        at = next;
+      }
+      lastSteps.push([at, chars[chars.length - 1]]);
+    }
+    const to = edges.push([]) - 1;
+    for (const [at, c] of lastSteps)
+      edges[at].push([c, to]);
+    from = to;
+  }
+  return edges;
+}
+function matchesFilter(edges, pattern) {
+  const m = pattern.length;
+  const reached = new Uint8Array(edges.length * (m + 1));
+  for (let node = 0; node < edges.length; node++) {
+    const base = node * (m + 1);
+    reached[base] = 1;
+    for (let j = 0; j < m; j++) {
+      if (reached[base + j] && pattern[j] === "*")
+        reached[base + j + 1] = 1;
+    }
+    if (reached[base + m])
+      return true;
+    for (const [ch, to] of edges[node]) {
+      const toBase = to * (m + 1);
+      for (let j = 0; j < m; j++) {
+        if (!reached[base + j])
+          continue;
+        const p = pattern[j];
+        if (p === "*")
+          reached[toBase + j] = 1;
+        else if (p === "?" || p === ch)
+          reached[toBase + j + 1] = 1;
+      }
+    }
+  }
+  return false;
+}
 function attachListeners(boardEl, config, app, refresh) {
   const ownerDoc = () => boardEl.ownerDocument;
   const refreshSoon = () => {
@@ -4976,13 +5052,7 @@ function attachListeners(boardEl, config, app, refresh) {
       clearHighlights();
   }
   const isNarrowNow = () => boardEl.dataset.narrow === "1";
-  const stripDiacritics = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[ßẞ]/g, "ss");
-  const normalizeHaystack = (s) => stripDiacritics(s).toLowerCase().replace(/[*_`]/g, "").replace(/\s+/g, "");
-  const normalizeQuery = (s) => stripDiacritics(s).toLowerCase().replace(/\s+/g, "");
-  const wildcardToRegExp = (query) => {
-    const escaped = query.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(escaped.replace(/\*/g, ".*").replace(/\?/g, "."));
-  };
+  const normalizeHaystack = (s) => s.toLowerCase().replace(/[*_`]/g, "").replace(/\s+/g, "");
   const subsSearchText = (subs) => (subs || []).map((s) => (s.text || "") + subsSearchText(s.subs || [])).join("");
   const cardSearchText = (card) => {
     let subs = [];
@@ -4991,6 +5061,16 @@ function attachListeners(boardEl, config, app, refresh) {
     } catch {
     }
     return normalizeHaystack((card.dataset.raw || "") + subsSearchText(subs));
+  };
+  const searchGraphs = /* @__PURE__ */ new WeakMap();
+  const cardSearchGraph = (card) => {
+    const text = cardSearchText(card);
+    let entry = searchGraphs.get(card);
+    if (!entry || entry.text !== text) {
+      entry = { text, graph: spellingGraph(text) };
+      searchGraphs.set(card, entry);
+    }
+    return entry.graph;
   };
   const restoreNarrowActiveColumn = () => {
     if (!isNarrowNow())
@@ -5028,7 +5108,7 @@ function attachListeners(boardEl, config, app, refresh) {
       delete boardEl.dataset.familyIsolate;
     }
     const searchInput = boardEl.querySelector("#kb-search-input");
-    const query = normalizeQuery(searchInput?.value ?? "");
+    const query = foldFilterQuery(searchInput?.value ?? "");
     if (!query) {
       allCards.forEach((c) => {
         c.style.display = "";
@@ -5036,10 +5116,10 @@ function attachListeners(boardEl, config, app, refresh) {
       restoreNarrowActiveColumn();
       return;
     }
-    const regex = wildcardToRegExp(query);
+    const pattern = Array.from(query);
     const matches = /* @__PURE__ */ new Map();
     for (const card of allCards)
-      matches.set(card, regex.test(cardSearchText(card)));
+      matches.set(card, matchesFilter(cardSearchGraph(card), pattern));
     const rootOf = /* @__PURE__ */ new Map();
     const familyMatches = /* @__PURE__ */ new Set();
     for (const card of allCards) {

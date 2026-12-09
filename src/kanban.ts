@@ -7170,6 +7170,107 @@ export async function buildBoard(
   statusEl.textContent = `Found: ${items.length} items`;
 }
 
+// ─── FILTER MATCHING ──────────────────────────────────────────────────────────
+
+// The board filter ignores accents and language-specific letters: the query
+// is folded to plain letters (foldFilterQuery), and each letter of the card
+// text matches any of the ways it is typed without its special form — so
+// "text" finds "Täxt", "muller" and "mueller" find "Müller", "strase" and
+// "strasse" find "Straße". A letter missing from this table matches its base
+// letter with the accents removed (é→e, ñ→n, ç→c, ś→s), which Unicode
+// decomposition provides; these letters have no such decomposition (ß, æ,
+// ø, ł, …) or more than one common spelling (ä as a, ae or e).
+// The first spelling is the one a letter typed in the query folds to.
+const LETTER_SPELLINGS: Record<string, string[]> = {
+  "ä": ["a", "ae", "e"],
+  "ö": ["o", "oe"],
+  "ü": ["u", "ue"],
+  "ß": ["ss", "s"],
+  "å": ["a", "aa"],
+  "æ": ["ae", "a", "e"],
+  "ø": ["o", "oe"],
+  "œ": ["oe", "o"],
+  "ł": ["l"],
+  "đ": ["d"],
+  "ð": ["d"],
+  "þ": ["th"],
+  "ı": ["i"],
+};
+
+// Spellings of one lowercase character. A lone combining mark yields "".
+function letterSpellings(ch: string): string[] {
+  return LETTER_SPELLINGS[ch] ?? [ch.normalize("NFD").replace(/[̀-ͯ]/g, "")];
+}
+
+// Lowercased, whitespace removed (so "text hig" also finds "texthig"), and
+// every letter replaced by its first spelling. "*" and "?" pass through as
+// wildcards.
+function foldFilterQuery(query: string): string {
+  let folded = "";
+  for (const ch of query.toLowerCase().replace(/\s+/g, "").normalize("NFC")) folded += letterSpellings(ch)[0];
+  return folded;
+}
+
+// Lowercase card text as a graph of characters for matchesFilter: each
+// character adds one path per spelling from its node to the next
+// character's, a multi-character spelling ("ss") through nodes of its own.
+// Every edge leads to a higher-numbered node, so one pass in node order
+// visits each node after all of its predecessors. graph[node] holds the
+// [character, target node] pairs leaving that node.
+type SpellingGraph = Array<Array<[string, number]>>;
+
+function spellingGraph(text: string): SpellingGraph {
+  const edges: SpellingGraph = [[]];
+  let from = 0;
+  for (const ch of text.normalize("NFC")) {
+    const spellings = letterSpellings(ch).filter((s) => s !== "");
+    if (spellings.length === 0) continue;
+    const lastSteps: Array<[number, string]> = []; // [node, character] of each spelling's final edge
+    for (const spelling of spellings) {
+      const chars = Array.from(spelling);
+      let at = from;
+      for (const c of chars.slice(0, -1)) {
+        const next = edges.push([]) - 1;
+        edges[at].push([c, next]);
+        at = next;
+      }
+      lastSteps.push([at, chars[chars.length - 1]]);
+    }
+    const to = edges.push([]) - 1;
+    for (const [at, c] of lastSteps) edges[at].push([c, to]);
+    from = to;
+  }
+  return edges;
+}
+
+// Whether `pattern` (a folded query split into characters; "*" matches any
+// run of characters, "?" any one) occurs anywhere in the text `edges` was
+// built from, with each character spelled any of its ways.
+// reached[node·(m+1) + j] marks that the first j pattern characters can end
+// at that node.
+function matchesFilter(edges: SpellingGraph, pattern: string[]): boolean {
+  const m = pattern.length;
+  const reached = new Uint8Array(edges.length * (m + 1));
+  for (let node = 0; node < edges.length; node++) {
+    const base = node * (m + 1);
+    reached[base] = 1; // a match may start anywhere
+    for (let j = 0; j < m; j++) {
+      if (reached[base + j] && pattern[j] === "*") reached[base + j + 1] = 1; // "*" matching nothing
+    }
+    if (reached[base + m]) return true;
+    for (const [ch, to] of edges[node]) {
+      const toBase = to * (m + 1);
+      for (let j = 0; j < m; j++) {
+        if (!reached[base + j]) continue;
+        const p = pattern[j];
+        if (p === "*") reached[toBase + j] = 1;
+        else if (p === "?" || p === ch) reached[toBase + j + 1] = 1;
+      }
+    }
+  }
+  return false;
+}
+
 // ─── EVENT LISTENERS ──────────────────────────────────────────────────────────
 
 // Returns a cleanup function that removes all listeners added here.
@@ -7347,33 +7448,16 @@ export function attachListeners(
   const isNarrowNow = () => boardEl.dataset.narrow === "1";
 
   // ── Search / filter ──
-  // Folds accented/diacritic letters to their base form (é→e, ü→u, ñ→n, ...)
-  // so the filter matches regardless of accents on either side — decompose
-  // to NFD (base letter + separate combining marks), then drop the marks. ß
-  // has no such decomposition under Unicode normalization (it isn't a base
-  // letter plus a combining mark), so it's folded separately to "ss" — the
-  // standard German transliteration, which also satisfies matching on a bare
-  // "s" (since "ss" contains "s"), not just "ss".
-  const stripDiacritics = (s: string): string =>
-    s.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[ßẞ]/g, "ss");
+  // Accents and language-specific letters are ignored on both sides; see
+  // FILTER MATCHING (foldFilterQuery, matchesFilter).
 
   // Strips markdown emphasis markers and all whitespace from card text so
   // "text hig" and "texthig" both match "...**higlightedguy**..." — words
   // glued together without spaces or ** are treated the same as words typed
-  // with them. The query gets its own (lighter) normalization below, since
+  // with them. The query gets its own normalization (foldFilterQuery), since
   // "*"/"?" in the query are wildcards, not markdown to strip.
   const normalizeHaystack = (s: string): string =>
-    stripDiacritics(s).toLowerCase().replace(/[*_`]/g, "").replace(/\s+/g, "");
-
-  const normalizeQuery = (s: string): string =>
-    stripDiacritics(s).toLowerCase().replace(/\s+/g, "");
-
-  // "*" → any run of characters, "?" → any single character; everything
-  // else is matched literally (regex-escaped first).
-  const wildcardToRegExp = (query: string): RegExp => {
-    const escaped = query.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(escaped.replace(/\*/g, ".*").replace(/\?/g, "."));
-  };
+    s.toLowerCase().replace(/[*_`]/g, "").replace(/\s+/g, "");
 
   const subsSearchText = (subs: any[]): string =>
     (subs || []).map((s: any) => (s.text || "") + subsSearchText(s.subs || [])).join("");
@@ -7382,6 +7466,20 @@ export function attachListeners(
     let subs: any[] = [];
     try { subs = JSON.parse(card.dataset.subs || "[]"); } catch { /* ignore malformed subs */ }
     return normalizeHaystack((card.dataset.raw || "") + subsSearchText(subs));
+  };
+
+  // A card's spelling graph is built on the first keystroke that filters it
+  // and reused for the following ones (building it costs more than matching
+  // against it); a changed card text rebuilds it.
+  const searchGraphs = new WeakMap<HTMLElement, { text: string; graph: SpellingGraph }>();
+  const cardSearchGraph = (card: HTMLElement): SpellingGraph => {
+    const text = cardSearchText(card);
+    let entry = searchGraphs.get(card);
+    if (!entry || entry.text !== text) {
+      entry = { text, graph: spellingGraph(text) };
+      searchGraphs.set(card, entry);
+    }
+    return entry.graph;
   };
 
   // Narrow (single-column/phone) layout normally shows only the active tab's
@@ -7439,7 +7537,7 @@ export function attachListeners(
     }
 
     const searchInput = boardEl.querySelector<HTMLInputElement>("#kb-search-input");
-    const query = normalizeQuery(searchInput?.value ?? "");
+    const query = foldFilterQuery(searchInput?.value ?? "");
 
     if (!query) {
       allCards.forEach((c) => { c.style.display = ""; });
@@ -7447,9 +7545,9 @@ export function attachListeners(
       return;
     }
 
-    const regex = wildcardToRegExp(query);
+    const pattern = Array.from(query);
     const matches = new Map<HTMLElement, boolean>();
-    for (const card of allCards) matches.set(card, regex.test(cardSearchText(card)));
+    for (const card of allCards) matches.set(card, matchesFilter(cardSearchGraph(card), pattern));
 
     const rootOf = new Map<HTMLElement, HTMLElement>();
     const familyMatches = new Set<HTMLElement>();
