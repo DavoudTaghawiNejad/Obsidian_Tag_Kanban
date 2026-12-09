@@ -35,7 +35,6 @@ export interface KanbanConfig {
   normMaybeSomeday: string[];
   normProject: string[];
   normActive: string[];
-  projectsDocument: string;
   allChildrenDoneColor: string;
   // Colors (empty string → fall back to Obsidian theme variable). These are
   // resolved hex values — computed by buildConfig() from each field's own
@@ -220,7 +219,6 @@ export function buildConfig(settings: KanbanSettings): KanbanConfig {
     normMaybeSomeday,
     normProject,
     normActive,
-    projectsDocument: settings.projectsDocument || "",
     allChildrenDoneColor: generalHex(settings.hueAllChildrenDone) || "#e03e3e",
     columnColors: Object.fromEntries(
       (settings.kanban || []).map((tag) => {
@@ -2068,9 +2066,7 @@ async function addNewItem(
 
     let cardText = userText.trim();
 
-    // Task goes into the chosen (or newly created) doc. Creating a doc here
-    // doesn't link it from the projects master document — a new note isn't a
-    // "project" just because a card was filed into it.
+    // Task goes into the chosen (or newly created) doc.
     const docTitle = sanitizeDocTitle(docName.trim() || cardText);
     const wantedPath = docPathFor(docTitle);
     let projFile = findExistingDoc(app, docTitle);

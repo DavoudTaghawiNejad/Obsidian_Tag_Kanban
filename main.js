@@ -112,7 +112,6 @@ function buildConfig(settings) {
     normMaybeSomeday,
     normProject,
     normActive,
-    projectsDocument: settings.projectsDocument || "",
     allChildrenDoneColor: generalHex(settings.hueAllChildrenDone) || "#e03e3e",
     columnColors: Object.fromEntries(
       (settings.kanban || []).map((tag) => {
@@ -7464,7 +7463,6 @@ var DEFAULT_SETTINGS = {
   allVaultNotes: true,
   projectColumns: [],
   activeColumns: ["#next", "#important", "#today"],
-  projectsDocument: "",
   keepLastExpandedMinutes: 5,
   columnMinWidth: 180,
   columnMaxWidth: 260,
@@ -7977,14 +7975,6 @@ var KanbanSettingTab = class extends import_obsidian4.PluginSettingTab {
           [-15, 15]
         );
       });
-      new import_obsidian4.Setting(containerEl).setName("Project master document").setDesc(
-        "Note where [[Project name]] links are collected when adding a card with 'Create new document' checked. Each new project link is prepended here (newest on top). Leave blank to disable."
-      ).addText(
-        (text) => text.setPlaceholder("Projects").setValue(this.plugin.settings.projectsDocument).onChange(async (value) => {
-          this.plugin.settings.projectsDocument = value.trim();
-          await this.plugin.saveSettings();
-        })
-      );
       new import_obsidian4.Setting(containerEl).setName("New task insert document").setDesc(
         'Note (and optional heading) where the + button inserts new tasks, e.g. "Tasks" or "Tasks#Inbox"'
       ).addText((text) => {

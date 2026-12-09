@@ -16,7 +16,6 @@ export interface KanbanSettings {
   allVaultNotes: boolean;
   projectColumns: string[];
   activeColumns: string[];
-  projectsDocument: string;
   // Minutes a manually-opened card stays expanded after the board stops
   // being the active leaf, so a brief tab-away doesn't collapse whatever the
   // user was reading. 0 disables it (cards always come back collapsed).
@@ -185,7 +184,6 @@ export const DEFAULT_SETTINGS: KanbanSettings = {
   allVaultNotes: true,
   projectColumns: [],
   activeColumns: ["#next", "#important", "#today"],
-  projectsDocument: "",
   keepLastExpandedMinutes: 5,
   columnMinWidth: 180,
   columnMaxWidth: 260,
@@ -865,22 +863,6 @@ class KanbanSettingTab extends PluginSettingTab {
         [-15, 15]
       );
     });
-
-    new Setting(containerEl)
-      .setName("Project master document")
-      .setDesc(
-        "Note where [[Project name]] links are collected when adding a card with 'Create new document' checked. " +
-        "Each new project link is prepended here (newest on top). Leave blank to disable."
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("Projects")
-          .setValue(this.plugin.settings.projectsDocument)
-          .onChange(async (value) => {
-            this.plugin.settings.projectsDocument = value.trim();
-            await this.plugin.saveSettings();
-          })
-      );
 
     new Setting(containerEl)
       .setName("New task insert document")
