@@ -350,6 +350,11 @@ function setLeftOpenName(name: string): void {
   leftOpenRe = new RegExp(`%%\\s*@${name}\\s*%%`, "i");
 }
 
+// Whether a raw line carries the (configured) left-open marker.
+export function isLeftOpenText(text: string): boolean {
+  return leftOpenRe.test(text ?? "");
+}
+
 // ─── UNCOUNTED (statistics exclusion) ────────────────────────────────────────
 // Two independent markers, both stamped as "%% @… %%" comments so Obsidian's
 // reading view never shows them (see TaskLine.uncounted/uncountedChildren):
@@ -2003,6 +2008,141 @@ async function moveToColumn(
   }
 }
 
+// Checks or unchecks one task line from outside the board (the statistics
+// page's checkboxes), with the same effect as the board's own controls:
+// - A card (a line with its own column tag): checking it moves it to Done
+//   exactly like a drop on the Done column (moveToColumn, which stamps the
+//   done date). The column it left is returned as fromColumn, so the caller
+//   can pass it back as reopenColumn to undo the check. Unchecking a card
+//   that is in Done moves it to reopenColumn — or to Due, the column
+//   reopened work returns to (as a Later card firing does), when there is
+//   none. Later and Recurrent are never reopen targets: moving into either
+//   asks for a date or trigger on the board, and into Recurrent also
+//   advances a repeat date and resets subtasks, none of which an undo should
+//   do silently. Those go to Due as well.
+// - Any other checkbox line: the board's subtask checkbox (onSubCheckClick).
+//   Checking stamps today's done date, drops a left-open marker, and stamps
+//   today's created date in Maybe Someday; unchecking clears the done date.
+// Unchecking also undoes the other two ways a line can read as done:
+// - #archived (see archiveLine): the stamp goes, so the task is open work
+//   on the board again. A top-level card archived in place (#archived took
+//   its Done tag's place) is reopened like a card in Done.
+// - An unchecked line still carrying a ✅ date (a recurring task's finished
+//   occurrence keeps it; so does a hand-unchecked line): the date goes, so
+//   it no longer counts as done.
+// expectedText is the line's trimmed text as the caller last saw it. When the
+// file has changed underneath (the line moved or was edited), nothing is
+// written and ok is false, so a stale row never toggles the wrong line.
+export async function setTaskChecked(
+  app: App,
+  filePath: string,
+  lineNum: number,
+  expectedText: string,
+  checked: boolean,
+  config: KanbanConfig,
+  reopenColumn: string | null = null
+): Promise<{ ok: boolean; fromColumn: string | null }> {
+  const fail = { ok: false, fromColumn: null };
+  try {
+    const { tFile, lines } = await readFileLines(app, filePath);
+    if (lineNum < 1 || lineNum > lines.length) return fail;
+    const raw = lines[lineNum - 1];
+    if (raw.trim() !== expectedText.trim()) return fail;
+    const parsed = parseTaskLine(raw);
+    const norms = parsed.tags.map(normalizeTag);
+    const isCard = parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban));
+
+    const reopenTarget = (): string => {
+      const reopenNorm = reopenColumn ? normalizeTag(reopenColumn) : null;
+      return (
+        (reopenNorm &&
+          reopenNorm !== config.normDone &&
+          reopenNorm !== config.normLater &&
+          reopenNorm !== config.normRecurrent &&
+          config.kanban.find((k) => normalizeTag(k) === reopenNorm)) ||
+        config.dueColumn
+      );
+    };
+
+    if (checked && isCard) {
+      const wasLater = norms.includes(config.normLater);
+      const fromNorm = norms.find((t) => config.normKanban.includes(t) && t !== config.normDone);
+      const fromColumn = fromNorm ? config.kanban.find((k) => normalizeTag(k) === fromNorm) ?? null : null;
+      const ok = await moveToColumn(app, filePath, lineNum, extractTags(raw), config.doneColumn, true, config, null, null, null, wasLater);
+      return { ok, fromColumn: ok ? fromColumn : null };
+    }
+
+    let unarchived = false;
+    if (!checked && parsed.tags.some(isArchivedTag)) {
+      parsed.tags = parsed.tags.filter((t) => !isArchivedTag(t));
+      unarchived = true;
+      if (!isCard && !/^\s/.test(raw)) {
+        // A top-level card archived in place: written without its #archived
+        // stamp first, then reopened by moveToColumn like a card in Done.
+        lines[lineNum - 1] = serializeTaskLine(parsed);
+        await writeFileLines(app, tFile, lines);
+        const ok = await moveToColumn(app, filePath, lineNum, extractTags(lines[lineNum - 1]), reopenTarget(), false, config);
+        return { ok, fromColumn: null };
+      }
+    }
+
+    if (!checked && isCard && norms.includes(config.normDone)) {
+      const ok = await moveToColumn(app, filePath, lineNum, extractTags(raw), reopenTarget(), false, config);
+      return { ok, fromColumn: null };
+    }
+
+    if (parsed.checked === null) return fail;
+    if (checked) {
+      if (parsed.checked) return fail;
+      parsed.checked = true;
+      parsed.doneDate = todayStr();
+      parsed.leftOpen = false; // checked work isn't "left open" any more (see LEFT OPEN)
+      if (isInMaybeSomeday(entryAtLine(lines, filePath, config, lineNum), config)) parsed.createdDate = parsed.doneDate;
+    } else {
+      if (!parsed.checked && !parsed.doneDate && !unarchived) return fail;
+      parsed.checked = false;
+      parsed.doneDate = null;
+    }
+    lines[lineNum - 1] = serializeTaskLine(parsed);
+    await writeFileLines(app, tFile, lines);
+    return { ok: true, fromColumn: null };
+  } catch (e: any) {
+    console.error("setTaskChecked failed:", e);
+    return fail;
+  }
+}
+
+// Removes the left-open marker from one subtask line (see LEFT OPEN) from
+// outside the board — the statistics page's struck-through circle, the
+// counterpart of the board's onLeftOpenIconClick — so it's plain open work
+// again. Whatever else still marks the unchecked line as put away goes too:
+// a leftover ✅ done-date (the statistics would count it as done again) and
+// an #archived stamp (a subtask left open when its card was archived — see
+// archiveLine — is hidden on the board while it carries one).
+// Same stale-row guard as setTaskChecked: returns false, writing nothing,
+// when the line no longer reads expectedText.
+export async function clearLeftOpen(app: App, filePath: string, lineNum: number, expectedText: string): Promise<boolean> {
+  try {
+    const { tFile, lines } = await readFileLines(app, filePath);
+    if (lineNum < 1 || lineNum > lines.length) return false;
+    const raw = lines[lineNum - 1];
+    if (raw.trim() !== expectedText.trim()) return false;
+    const parsed = parseTaskLine(raw);
+    if (!parsed.leftOpen) return false;
+    parsed.leftOpen = false;
+    if (parsed.checked === false) {
+      parsed.doneDate = null;
+      parsed.tags = parsed.tags.filter((t) => !isArchivedTag(t));
+    }
+    lines[lineNum - 1] = serializeTaskLine(parsed);
+    await writeFileLines(app, tFile, lines);
+    return true;
+  } catch (e: any) {
+    console.error("clearLeftOpen failed:", e);
+    return false;
+  }
+}
+
 // Resets one subtask line (already parsed from `rawLine`, mutated in place)
 // for the next occurrence of the recurring card it belongs to — the reset
 // every route back into Recurrent applies (see resetSubtreeForRecurrence and
@@ -3160,8 +3300,11 @@ export async function collectArchivedItems(
       !e.item.tags.some((t: string) => matchesKanbanTag(t, config.normKanban)) &&
       (calloutLines.has(e.item.line) || e.item.tags.some((t: string) => normalizeTag(t) === archivedNorm));
 
+    // inCallout: the card was moved into the "Archived" callout, so its
+    // lines carry a "> " prefix and can't be edited where they stand —
+    // unlike a card archived in place (stamped #archived, see archiveLine).
     for (const e of parseFileEntries(view, filePath, config, isArchivedRoot)) {
-      result.push({ ...e, archived: true, state: "collapsed" });
+      result.push({ ...e, archived: true, inCallout: calloutLines.has(e.item.line), state: "collapsed" });
     }
   }
   return result;

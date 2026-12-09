@@ -200,6 +200,9 @@ function setLeftOpenName(name) {
   leftOpenName = name;
   leftOpenRe = new RegExp(`%%\\s*@${name}\\s*%%`, "i");
 }
+function isLeftOpenText(text) {
+  return leftOpenRe.test(text ?? "");
+}
 var UNCOUNTED_RE = /%%\s*@uncounted\s*%%/;
 var UNCOUNTED_CHILDREN_RE = /%%\s*@(?:uncounted_children|ucc)\s*%%/;
 function isUncountedText(text) {
@@ -1328,6 +1331,92 @@ async function moveToColumn(app, filePath, lineNum, originalTags, targetTag, isD
     return false;
   }
 }
+async function setTaskChecked(app, filePath, lineNum, expectedText, checked, config, reopenColumn = null) {
+  const fail = { ok: false, fromColumn: null };
+  try {
+    const { tFile, lines } = await readFileLines(app, filePath);
+    if (lineNum < 1 || lineNum > lines.length)
+      return fail;
+    const raw = lines[lineNum - 1];
+    if (raw.trim() !== expectedText.trim())
+      return fail;
+    const parsed = parseTaskLine(raw);
+    const norms = parsed.tags.map(normalizeTag);
+    const isCard = parsed.tags.some((t) => matchesKanbanTag(t, config.normKanban));
+    const reopenTarget = () => {
+      const reopenNorm = reopenColumn ? normalizeTag(reopenColumn) : null;
+      return reopenNorm && reopenNorm !== config.normDone && reopenNorm !== config.normLater && reopenNorm !== config.normRecurrent && config.kanban.find((k) => normalizeTag(k) === reopenNorm) || config.dueColumn;
+    };
+    if (checked && isCard) {
+      const wasLater = norms.includes(config.normLater);
+      const fromNorm = norms.find((t) => config.normKanban.includes(t) && t !== config.normDone);
+      const fromColumn = fromNorm ? config.kanban.find((k) => normalizeTag(k) === fromNorm) ?? null : null;
+      const ok = await moveToColumn(app, filePath, lineNum, extractTags(raw), config.doneColumn, true, config, null, null, null, wasLater);
+      return { ok, fromColumn: ok ? fromColumn : null };
+    }
+    let unarchived = false;
+    if (!checked && parsed.tags.some(isArchivedTag)) {
+      parsed.tags = parsed.tags.filter((t) => !isArchivedTag(t));
+      unarchived = true;
+      if (!isCard && !/^\s/.test(raw)) {
+        lines[lineNum - 1] = serializeTaskLine(parsed);
+        await writeFileLines(app, tFile, lines);
+        const ok = await moveToColumn(app, filePath, lineNum, extractTags(lines[lineNum - 1]), reopenTarget(), false, config);
+        return { ok, fromColumn: null };
+      }
+    }
+    if (!checked && isCard && norms.includes(config.normDone)) {
+      const ok = await moveToColumn(app, filePath, lineNum, extractTags(raw), reopenTarget(), false, config);
+      return { ok, fromColumn: null };
+    }
+    if (parsed.checked === null)
+      return fail;
+    if (checked) {
+      if (parsed.checked)
+        return fail;
+      parsed.checked = true;
+      parsed.doneDate = todayStr();
+      parsed.leftOpen = false;
+      if (isInMaybeSomeday(entryAtLine(lines, filePath, config, lineNum), config))
+        parsed.createdDate = parsed.doneDate;
+    } else {
+      if (!parsed.checked && !parsed.doneDate && !unarchived)
+        return fail;
+      parsed.checked = false;
+      parsed.doneDate = null;
+    }
+    lines[lineNum - 1] = serializeTaskLine(parsed);
+    await writeFileLines(app, tFile, lines);
+    return { ok: true, fromColumn: null };
+  } catch (e) {
+    console.error("setTaskChecked failed:", e);
+    return fail;
+  }
+}
+async function clearLeftOpen(app, filePath, lineNum, expectedText) {
+  try {
+    const { tFile, lines } = await readFileLines(app, filePath);
+    if (lineNum < 1 || lineNum > lines.length)
+      return false;
+    const raw = lines[lineNum - 1];
+    if (raw.trim() !== expectedText.trim())
+      return false;
+    const parsed = parseTaskLine(raw);
+    if (!parsed.leftOpen)
+      return false;
+    parsed.leftOpen = false;
+    if (parsed.checked === false) {
+      parsed.doneDate = null;
+      parsed.tags = parsed.tags.filter((t) => !isArchivedTag(t));
+    }
+    lines[lineNum - 1] = serializeTaskLine(parsed);
+    await writeFileLines(app, tFile, lines);
+    return true;
+  } catch (e) {
+    console.error("clearLeftOpen failed:", e);
+    return false;
+  }
+}
 function resetSubLineForRecurrence(parsed, rawLine, config) {
   let changed = false;
   let droppedDoneTag = false;
@@ -2034,7 +2123,7 @@ async function collectArchivedItems(app, targetFilePaths, config) {
     }
     const isArchivedRoot = (e) => e.hierarchy_level === 0 && !e.item.tags.some((t) => matchesKanbanTag(t, config.normKanban)) && (calloutLines.has(e.item.line) || e.item.tags.some((t) => normalizeTag(t) === archivedNorm));
     for (const e of parseFileEntries(view, filePath, config, isArchivedRoot)) {
-      result.push({ ...e, archived: true, state: "collapsed" });
+      result.push({ ...e, archived: true, inCallout: calloutLines.has(e.item.line), state: "collapsed" });
     }
   }
   return result;
@@ -6611,6 +6700,13 @@ function dayLabel(d, today) {
     return "Yesterday";
   return WEEKDAYS_ABBR[d.getDay()];
 }
+function doneDayLabel(d, today) {
+  const diffDays = Math.round((today.getTime() - d.getTime()) / 864e5);
+  if (diffDays < 7)
+    return dayLabel(d, today);
+  const md = `${MONTHS_ABBR[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === today.getFullYear() ? md : `${md}, ${d.getFullYear()}`;
+}
 function saturdayOnOrBefore(d) {
   return addDays(d, -((d.getDay() + 1) % 7));
 }
@@ -6747,7 +6843,7 @@ function cleanTaskText(raw) {
   text = text.replace(/(?<!\w)#\w+/g, "").replace(/(?<!\S)@\S+/g, "").replace(/\s{2,}/g, " ").trim();
   return text;
 }
-function collectOpenAndEvents(items, config, vaultName) {
+function collectOpenAndEvents(items, config, vaultName, stickyKeys) {
   const events = [];
   const PARKED_EXCLUDED_TAGS = /* @__PURE__ */ new Set([config.normLater, config.normRecurrent, ...config.normMaybeSomeday]);
   const OPEN_EXCLUDED_TAGS = /* @__PURE__ */ new Set([config.normDone, ...PARKED_EXCLUDED_TAGS]);
@@ -6765,7 +6861,8 @@ function collectOpenAndEvents(items, config, vaultName) {
       events.push({
         key: `${filePath}::${node.line}`,
         createdDate: extractCreatedDate(node.text),
-        doneDate: extractDoneDate(node.text),
+        // Left open means not done — see matchDate in collectDoneGroups.
+        doneDate: isLeftOpenText(node.text) ? null : extractDoneDate(node.text),
         title,
         isOwnCard: isArchivedCard || norms.some((t) => config.normKanban.includes(t)),
         checked,
@@ -6806,6 +6903,7 @@ function collectOpenAndEvents(items, config, vaultName) {
         result.push({
           filePath,
           line: s.line,
+          text: s.text,
           checked: isCheckedItemText(s.text),
           column: nodeColumnLabel(s.tags ?? [], config),
           createdDate: extractCreatedDate(s.text),
@@ -6845,32 +6943,40 @@ function collectOpenAndEvents(items, config, vaultName) {
       visitForEvents(card.item, [], card.filePath, false, !!card.archived);
     }
   }
+  const buildCardRow = (card) => {
+    const kidsExcluded = isUncountedChildrenNode(card.item);
+    const subCounts = countSubs(card.item.subs, kidsExcluded);
+    const createdDate = extractCreatedDate(card.item.text);
+    const children = buildTaskChildren(card.filePath, card.item.subs, kidsExcluded);
+    return {
+      filePath: card.filePath,
+      line: card.item.line,
+      text: card.item.text,
+      checked: card.item.tags.some((t) => normalizeTag(t) === config.normDone) || isCheckedItemText(card.item.text),
+      column: nodeColumnLabel(card.item.tags, config),
+      tags: card.item.tags,
+      createdDate,
+      doneDate: extractDoneDate(card.item.text),
+      ageDate: maxSubtaskDoneDate(children) ?? createdDate,
+      displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(card.item.text), vaultName)),
+      children,
+      subCount: subCounts.total,
+      openSubCount: subCounts.open
+    };
+  };
   const openCards = [];
+  const stickyCards = [];
   for (const card of items) {
     const key = `${card.filePath}::${card.item.line}`;
+    if (card.archived || isUncountedNode(card.item) || excludedKeys.has(key))
+      continue;
     const norms = card.item.tags.map(normalizeTag);
-    if (!card.archived && !norms.some((t) => OPEN_EXCLUDED_TAGS.has(t)) && !isUncountedNode(card.item) && !excludedKeys.has(key)) {
-      const kidsExcluded = isUncountedChildrenNode(card.item);
-      const subCounts = countSubs(card.item.subs, kidsExcluded);
-      const createdDate = extractCreatedDate(card.item.text);
-      const children = buildTaskChildren(card.filePath, card.item.subs, kidsExcluded);
-      openCards.push({
-        filePath: card.filePath,
-        line: card.item.line,
-        checked: false,
-        column: nodeColumnLabel(card.item.tags, config),
-        tags: card.item.tags,
-        createdDate,
-        doneDate: extractDoneDate(card.item.text),
-        ageDate: maxSubtaskDoneDate(children) ?? createdDate,
-        displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(card.item.text), vaultName)),
-        children,
-        subCount: subCounts.total,
-        openSubCount: subCounts.open
-      });
-    }
+    if (!norms.some((t) => OPEN_EXCLUDED_TAGS.has(t)))
+      openCards.push(buildCardRow(card));
+    else if (stickyKeys.has(key))
+      stickyCards.push(buildCardRow(card));
   }
-  return { events, openCards };
+  return { events, openCards, stickyCards };
 }
 async function collectDeletedEvents(app, paths) {
   const results = [];
@@ -6942,12 +7048,14 @@ function buildOpenTotals(buckets, events, deletedEvents, openCards) {
     return spans.filter((sp) => sp.created < end && sp.closed >= end).length;
   });
 }
-function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
+function collectDoneGroups(items, vaultName, rangeStart, rangeEnd, stickyKeys) {
   const inRange = (d) => d.getTime() >= rangeStart.getTime() && d.getTime() <= rangeEnd.getTime();
   const matchDate = (node) => {
     if ((node.tags ?? []).some((t) => normalizeTag(t) === "deleted"))
       return null;
     if (isUncountedText(node.text))
+      return null;
+    if (isLeftOpenText(node.text))
       return null;
     const m = (node.text ?? "").match(/✅(\d{4}-\d{2}-\d{2})/);
     if (!m)
@@ -6967,34 +7075,56 @@ function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
   };
   for (const card of items)
     collectChildKeys(card.filePath, card.item.subs);
-  const buildChildren = (filePath, subs, excluded) => {
-    const result = [];
+  const buildChildren = (filePath, subs, excluded, readOnly, depth) => {
+    const nodes = [];
+    let relevant = false;
     for (const sub of subs || []) {
       if ((sub.tags ?? []).some((t) => normalizeTag(t) === "deleted"))
         continue;
-      if (excluded || isUncountedText(sub.text)) {
-        result.push(...buildChildren(filePath, sub.subs, excluded || isUncountedChildrenText(sub.text)));
+      const selfExcluded = excluded || isUncountedText(sub.text);
+      const kidsExcluded = excluded || isUncountedChildrenText(sub.text);
+      if (isCheckboxItemText(sub.text) && !selfExcluded) {
+        const built = buildNode(filePath, sub, readOnly, kidsExcluded, depth);
+        nodes.push(built.node);
+        relevant = relevant || built.relevant;
       } else {
-        const built = buildNode(filePath, sub);
-        if (built)
-          result.push(built);
+        const inner = buildChildren(filePath, sub.subs, kidsExcluded, readOnly, depth);
+        nodes.push(...inner.nodes);
+        relevant = relevant || inner.relevant;
       }
     }
-    return result;
+    return { nodes, relevant };
   };
-  const buildNode = (filePath, node) => {
+  const hasOpenWork = (subs) => {
+    for (const sub of subs || []) {
+      const norms = (sub.tags ?? []).map(normalizeTag);
+      if (norms.includes("deleted") || norms.includes("archived"))
+        continue;
+      if (isCheckboxItemText(sub.text) && !isCheckedItemText(sub.text) && !isLeftOpenText(sub.text))
+        return true;
+      if (hasOpenWork(sub.subs))
+        return true;
+    }
+    return false;
+  };
+  const buildNode = (filePath, node, readOnly, kidsExcluded, depth) => {
     const date = matchDate(node);
-    const children = buildChildren(filePath, node.subs, isUncountedChildrenText(node.text));
-    if (!date && children.length === 0)
-      return null;
+    const kids = buildChildren(filePath, node.subs, kidsExcluded, readOnly, depth + 1);
     return {
-      filePath,
-      line: node.line,
-      depth: node.hierarchy_level ?? 0,
-      matched: !!date,
-      date,
-      displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(node.text), vaultName)),
-      children
+      node: {
+        filePath,
+        line: node.line,
+        text: node.text,
+        depth,
+        matched: !!date,
+        checked: !!date || isCheckedItemText(node.text),
+        readOnly,
+        hasOpenSubtasks: hasOpenWork(node.subs),
+        date,
+        displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(node.text), vaultName)),
+        children: kids.nodes
+      },
+      relevant: !!date || kids.relevant || stickyKeys.has(`${filePath}::${node.line}`)
     };
   };
   const maxDateOf = (node) => {
@@ -7010,12 +7140,12 @@ function collectDoneGroups(items, vaultName, rangeStart, rangeEnd) {
       continue;
     if ((card.item.tags ?? []).some((t) => normalizeTag(t) === "deleted"))
       continue;
-    const root = buildNode(card.filePath, card.item);
-    if (!root)
+    const built = buildNode(card.filePath, card.item, !!(card.archived && card.inCallout), isUncountedChildrenText(card.item.text), 0);
+    if (!built.relevant)
       continue;
-    groups.push({ root, maxDate: maxDateOf(root) });
+    groups.push({ key, root: built.node, maxDate: maxDateOf(built.node) });
   }
-  groups.sort((a, b) => b.maxDate - a.maxDate);
+  groups.sort((a, b) => a.maxDate === b.maxDate ? 0 : a.maxDate < b.maxDate ? 1 : -1);
   return groups;
 }
 function svgEl(doc, tag, attrs = {}) {
@@ -7270,6 +7400,26 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
     this.isRefreshing = false;
     this.refreshPending = false;
     this.debounceTimer = null;
+    // Keeps the task tables steady while they're worked through with their
+    // checkboxes (see wireCheckbox in render). A toggle re-renders the page,
+    // and without these the row would drop out of the tab (an open card
+    // checked into Done, a done task unchecked), jump to another place (a
+    // checked subtask makes its card's age 0 days) or vanish into a collapsed
+    // parent. All keys are filePath::line; a toggle never moves a line.
+    // Cleared whenever the tab or the range changes (resetStickyState).
+    //   stickyRows: lines a checkbox here touched — kept in the table even
+    //     once they no longer belong to it.
+    //   stickySortKeys: each top-level row's sort key as of the first toggle,
+    //     so the rows keep their order.
+    //   expandOverrides: expanded/collapsed state of rows, recorded on every
+    //     toggle and every ▶/▼ click, so a re-render doesn't reset it.
+    this.stickyRows = /* @__PURE__ */ new Set();
+    this.stickySortKeys = /* @__PURE__ */ new Map();
+    this.expandOverrides = /* @__PURE__ */ new Map();
+    // The column a card left when it was checked into Done here — where
+    // unchecking it here returns it (see setTaskChecked's reopenColumn). Kept
+    // for the view's lifetime, across tab and range changes.
+    this.reopenColumns = /* @__PURE__ */ new Map();
     this.plugin = plugin;
   }
   getViewType() {
@@ -7299,6 +7449,11 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
   }
   async refresh() {
     await this.render();
+  }
+  resetStickyState() {
+    this.stickyRows.clear();
+    this.stickySortKeys.clear();
+    this.expandOverrides.clear();
   }
   scheduleRefresh(delay = 400) {
     if (this.debounceTimer)
@@ -7353,6 +7508,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
         ["thisYear", "This year"],
         ["last12months", "Last 12 months"]
       ];
+      const rangeLabel = modes.find(([m]) => m === this.rangeMode)[1];
       for (const [mode, label] of modes) {
         const active = this.rangeMode === mode;
         const btn = toggleBar.createEl("button", { text: label });
@@ -7361,6 +7517,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
           if (this.rangeMode === mode)
             return;
           this.rangeMode = mode;
+          this.resetStickyState();
           this.render();
         });
       }
@@ -7385,7 +7542,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
         ...await collectItems(this.app, paths, config),
         ...await collectArchivedItems(this.app, paths, config)
       ];
-      const { events, openCards } = collectOpenAndEvents(items, config, vaultName);
+      const { events, openCards, stickyCards } = collectOpenAndEvents(items, config, vaultName, this.stickyRows);
       const deletedEvents = await collectDeletedEvents(this.app, paths);
       const today = startOfToday();
       const weekStart = getLast7DaysStart();
@@ -7393,7 +7550,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       const totalOpen = openCards.length;
       const newThisWeek = events.filter((e) => e.createdDate && inLast7(e.createdDate) && !e.excludedFromNew && e.isOwnCard).length;
       const doneThisWeek = events.filter((e) => e.doneDate && inLast7(e.doneDate)).length;
-      const agedCards = openCards.filter((c) => c.createdDate);
+      const agedCards = openCards.filter((c) => c.createdDate && c.createdDate.getTime() < today.getTime());
       const avgAgeDays = agedCards.length ? Math.round(agedCards.reduce((sum, c) => sum + (today.getTime() - c.createdDate.getTime()) / 864e5, 0) / agedCards.length) : 0;
       const tileRow = container.createDiv();
       tileRow.style.cssText = "display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px;";
@@ -7422,7 +7579,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
         "Cards whose creation stamp falls in the last 7 days (today and the 6 days before it) \u2014 same card-only counting as Open tasks (a plain subtask's own creation stamp never counts on its own), except a card tagged Done still counts here even though Open tasks never counts it: a card created and finished the same week is legitimately both new and done that week. Only Later, Recurrent, and any Maybe Someday column are excluded."
       );
       tile("Done this week", String(doneThisWeek), "Cards or subtasks whose \u2705 done-date stamp falls in the last 7 days (today and the 6 days before it).");
-      tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today \u2212 creation date) across open cards (same definition as the Open tasks tile) with a recorded creation date. Cards with no recorded date aren't counted.");
+      tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today \u2212 creation date) across open cards (same definition as the Open tasks tile). Cards created today aren't counted, nor are cards with no recorded creation date.");
       const layout = buildRangeLayout(this.rangeMode);
       const { buckets } = layout;
       const createdDates = events.filter((e) => !e.excludedFromNew && e.isOwnCard).map((e) => e.createdDate);
@@ -7488,7 +7645,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       const tabBar = container.createDiv();
       tabBar.style.cssText = "display:flex;gap:4px;border:1px solid var(--background-modifier-border);border-radius:6px;padding:2px;margin-bottom:12px;width:fit-content;";
       const tabs = [
-        ["done", "Done this week"],
+        ["done", `Done ${rangeLabel.charAt(0).toLowerCase()}${rangeLabel.slice(1)}`],
         ["open", "Oldest open tasks"]
       ];
       for (const [tab, label] of tabs) {
@@ -7499,6 +7656,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
           if (this.activeTab === tab)
             return;
           this.activeTab = tab;
+          this.resetStickyState();
           this.render();
         });
       }
@@ -7510,18 +7668,86 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
         for (const c of r.children)
           applyVisibility(c, childrenVisible);
       };
-      if (this.activeTab === "open") {
-        const sortedOpen = [...openCards].sort((a, b) => {
-          if (a.ageDate && b.ageDate)
-            return a.ageDate.getTime() - b.ageDate.getTime();
-          if (a.ageDate)
-            return -1;
-          if (b.ageDate)
-            return 1;
-          return a.filePath === b.filePath ? a.line - b.line : a.filePath.localeCompare(b.filePath);
+      const appendCheckbox = (cell, node, checked, readOnly, ancestorKeys) => {
+        if (!checked && isLeftOpenText(node.text)) {
+          const mark = cell.createSpan({
+            text: "\u2298",
+            attr: { title: readOnly ? "Left open" : "Left open \u2014 click to remove the mark" }
+          });
+          mark.style.cssText = `display:inline-block;width:13px;margin:0 6px 0 3px;text-align:center;vertical-align:middle;font-size:1.1em;line-height:1;color:var(--kb-accent);cursor:${readOnly ? "default" : "pointer"};`;
+          if (readOnly)
+            return;
+          let busy = false;
+          mark.addEventListener("click", async () => {
+            if (busy)
+              return;
+            busy = true;
+            holdRowsInPlace(node, ancestorKeys);
+            if (!await clearLeftOpen(this.app, node.filePath, node.line, node.text)) {
+              new import_obsidian3.Notice("Couldn't update this task: its line has changed since the page was drawn. The page has been refreshed.");
+            }
+            await this.render();
+          });
+          return;
+        }
+        const cb = cell.createEl("input", { attr: { type: "checkbox" } });
+        cb.checked = checked;
+        wireCheckbox(cb, node, readOnly, ancestorKeys);
+      };
+      const renderedRows = [];
+      const rootSortKeys = /* @__PURE__ */ new Map();
+      const keyOf = (n) => `${n.filePath}::${n.line}`;
+      const holdRowsInPlace = (node, ancestorKeys) => {
+        this.stickyRows.add(keyOf(node));
+        for (const [k, v] of rootSortKeys)
+          if (!this.stickySortKeys.has(k))
+            this.stickySortKeys.set(k, v);
+        for (const r of renderedRows)
+          if (r.rendered.children.length)
+            this.expandOverrides.set(r.key, r.rendered.expanded);
+        for (const a of ancestorKeys)
+          this.expandOverrides.set(a, true);
+      };
+      const wireCheckbox = (cb, node, readOnly, ancestorKeys) => {
+        const toggleable = !readOnly && /^[-*+]\s/.test(node.text);
+        cb.disabled = !toggleable;
+        cb.style.cssText = `margin-right:6px;vertical-align:middle;cursor:${toggleable ? "pointer" : "default"};`;
+        if (readOnly)
+          cb.title = "In the note's Archived section \u2014 can't be changed here";
+        if (!toggleable)
+          return;
+        cb.addEventListener("change", async () => {
+          cb.disabled = true;
+          const key = keyOf(node);
+          holdRowsInPlace(node, ancestorKeys);
+          const result = await setTaskChecked(this.app, node.filePath, node.line, node.text, cb.checked, config, this.reopenColumns.get(key) ?? null);
+          if (result.fromColumn)
+            this.reopenColumns.set(key, result.fromColumn);
+          else if (result.ok && !cb.checked)
+            this.reopenColumns.delete(key);
+          if (!result.ok)
+            new import_obsidian3.Notice("Couldn't update this task: its line has changed since the page was drawn. The page has been refreshed.");
+          await this.render();
         });
-        const oldest = sortedOpen.slice(0, 15);
-        if (!oldest.length) {
+      };
+      const startExpanded = (key, byDefault) => this.expandOverrides.get(key) ?? byDefault;
+      const wireToggle = (toggleSpan, key, rendered) => {
+        toggleSpan.addEventListener("click", () => {
+          rendered.expanded = !rendered.expanded;
+          this.expandOverrides.set(key, rendered.expanded);
+          toggleSpan.textContent = rendered.expanded ? "\u25BC" : "\u25B6";
+          applyVisibility(rendered, true);
+        });
+      };
+      const compareNumbers = (x, y) => x === y ? 0 : x < y ? -1 : 1;
+      if (this.activeTab === "open") {
+        const sortKeyOf = (c) => this.stickySortKeys.get(keyOf(c)) ?? (c.ageDate ? c.ageDate.getTime() : Infinity);
+        const sortedOpen = [...openCards, ...stickyCards].sort(
+          (a, b) => compareNumbers(sortKeyOf(a), sortKeyOf(b)) || (a.filePath === b.filePath ? a.line - b.line : a.filePath.localeCompare(b.filePath))
+        );
+        for (const c of sortedOpen)
+          rootSortKeys.set(keyOf(c), sortKeyOf(c));
+        if (!sortedOpen.length) {
           tableWrap.createEl("p", { text: "No open tasks.", attr: { style: "color:var(--kb-text);opacity:.7;" } });
         } else {
           const table = tableWrap.createEl("table");
@@ -7531,10 +7757,10 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
           const SUB_COL_W = "90px";
           const COLUMN_COL_W = "110px";
           const headRow = table.createEl("thead").createEl("tr");
-          for (const label of ["Age (days)", "Task", "Subtasks", "Column", "File"]) {
+          for (const label of ["Age", "Task", "Subtasks", "Column", "File"]) {
             const th = headRow.createEl("th", { text: label });
             th.style.cssText = "text-align:left;padding:8px 10px;border-bottom:2px solid var(--background-modifier-border);white-space:nowrap;";
-            if (label === "Age (days)") {
+            if (label === "Age") {
               th.style.cssText += `width:${AGE_COL_W};min-width:${AGE_COL_W};max-width:${AGE_COL_W};cursor:help;`;
               th.title = "Days since this card was created \u2014 or, if a subtask has been completed more recently, days since that completion instead. A card with subtasks still getting checked off isn't stale, however old the card itself is.";
             }
@@ -7546,7 +7772,8 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
               th.style.cssText += `width:${COLUMN_COL_W};min-width:${COLUMN_COL_W};max-width:${COLUMN_COL_W};`;
           }
           const tbody = table.createEl("tbody");
-          const renderTaskNode = (node, depth, isRoot, rootAgeDate) => {
+          const renderTaskNode = (node, depth, isRoot, ancestorKeys, rootAgeDate) => {
+            const key = keyOf(node);
             const row = tbody.createEl("tr");
             row.style.cssText = "border-bottom:1px solid var(--background-modifier-border);";
             const isOpen = isRoot || !node.checked;
@@ -7556,12 +7783,10 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
             ageCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${AGE_COL_W};min-width:${AGE_COL_W};max-width:${AGE_COL_W};`;
             const taskCell = row.createEl("td");
             taskCell.style.cssText = `padding:8px 10px 8px ${10 + depth * 18}px;white-space:nowrap;overflow:hidden;`;
-            const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
-            checkboxEl.disabled = true;
-            checkboxEl.checked = isRoot ? false : node.checked;
-            checkboxEl.style.cssText = "margin-right:6px;vertical-align:middle;cursor:default;";
+            appendCheckbox(taskCell, node, node.checked, false, ancestorKeys);
             const hasChildren = node.children.length > 0;
-            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "\u25B6" : "" });
+            const expanded = hasChildren && startExpanded(key, false);
+            const toggleSpan = taskCell.createSpan({ text: hasChildren ? expanded ? "\u25BC" : "\u25B6" : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${hasChildren ? "cursor:pointer;" : "visibility:hidden;"}`;
             const textSpan = taskCell.createSpan({
               attr: {
@@ -7582,32 +7807,55 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
               e.preventDefault();
               void this.openSource(node.filePath, node.line);
             });
-            const rendered = { row, children: [], expanded: false };
+            const rendered = { row, children: [], expanded };
+            renderedRows.push({ key, rendered });
             for (const child of node.children) {
-              rendered.children.push(renderTaskNode(child, depth + 1, false));
+              rendered.children.push(renderTaskNode(child, depth + 1, false, [...ancestorKeys, key]));
             }
-            if (hasChildren) {
-              toggleSpan.addEventListener("click", () => {
-                rendered.expanded = !rendered.expanded;
-                toggleSpan.textContent = rendered.expanded ? "\u25BC" : "\u25B6";
-                applyVisibility(rendered, true);
-              });
-            }
+            if (hasChildren)
+              wireToggle(toggleSpan, key, rendered);
             return rendered;
           };
-          for (const row of oldest) {
-            const rendered = renderTaskNode(row, 0, true, row.ageDate);
+          const divider = (text) => {
+            const td = tbody.createEl("tr").createEl("td", { text, attr: { colspan: "5" } });
+            td.style.cssText = "padding:16px 10px 4px;font-size:.8em;font-weight:600;color:var(--kb-text);opacity:.65;border-bottom:2px solid var(--background-modifier-border);";
+          };
+          const monthsAgo = (k) => new Date(today.getFullYear(), today.getMonth() - k, today.getDate());
+          const ageSections = [
+            // Youngest first: a card falls in the first one it is newer than.
+            ["Less than one week old", addDays(today, -7)],
+            ["Less than one month old", monthsAgo(1)],
+            ["Less than half a year old", monthsAgo(6)],
+            ["Less than one year old", monthsAgo(12)]
+          ];
+          const sectionOf = (sortKey) => {
+            if (sortKey === Infinity)
+              return "No creation date";
+            const hit = ageSections.find(([, after]) => sortKey > after.getTime());
+            return hit ? hit[0] : null;
+          };
+          let prevSection;
+          for (const row of sortedOpen) {
+            const rowSection = sectionOf(rootSortKeys.get(keyOf(row)));
+            if (prevSection !== void 0 && rowSection !== null && rowSection !== prevSection)
+              divider(rowSection);
+            prevSection = rowSection;
+            const rendered = renderTaskNode(row, 0, true, [], row.ageDate);
             applyVisibility(rendered, true);
           }
         }
       } else {
-        const doneGroups = collectDoneGroups(items, vaultName, weekStart, today);
+        const doneGroups = collectDoneGroups(items, vaultName, buckets[0].start, today, this.stickyRows);
+        const groupSortKey = (g) => this.stickySortKeys.get(g.key) ?? g.maxDate;
+        doneGroups.sort((a, b) => compareNumbers(groupSortKey(b), groupSortKey(a)));
+        for (const g of doneGroups)
+          rootSortKeys.set(g.key, groupSortKey(g));
         if (!doneGroups.length) {
           tableWrap.createEl("p", { text: "No completed tasks in this range.", attr: { style: "color:var(--kb-text);opacity:.7;" } });
         } else {
           const table = tableWrap.createEl("table");
           table.style.cssText = "width:100%;table-layout:fixed;border-collapse:collapse;color:var(--kb-text);";
-          const DAY_COL_W = "100px";
+          const DAY_COL_W = "110px";
           const TASK_COL_W = "40%";
           const SUB_COL_W = "90px";
           const headRow = table.createEl("thead").createEl("tr");
@@ -7622,19 +7870,18 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
               th.style.cssText += `width:${SUB_COL_W};min-width:${SUB_COL_W};max-width:${SUB_COL_W};`;
           }
           const tbody = table.createEl("tbody");
-          const renderDoneNode = (node, isRoot) => {
+          const renderDoneNode = (node, isRoot, ancestorKeys) => {
+            const key = keyOf(node);
             const row = tbody.createEl("tr");
             row.style.cssText = "border-bottom:1px solid var(--background-modifier-border);";
-            const dayCell = row.createEl("td", { text: node.matched && node.date ? dayLabel(node.date, today) : "\u2014" });
+            const dayCell = row.createEl("td", { text: node.matched && node.date ? doneDayLabel(node.date, today) : "\u2014" });
             dayCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${DAY_COL_W};min-width:${DAY_COL_W};max-width:${DAY_COL_W};`;
             const taskCell = row.createEl("td");
             taskCell.style.cssText = `padding:8px 10px 8px ${10 + node.depth * 18}px;white-space:nowrap;overflow:hidden;`;
-            const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
-            checkboxEl.disabled = true;
-            checkboxEl.checked = node.matched;
-            checkboxEl.style.cssText = "margin-right:6px;vertical-align:middle;cursor:default;";
+            appendCheckbox(taskCell, node, node.checked, node.readOnly, ancestorKeys);
             const hasChildren = node.children.length > 0;
-            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "\u25BC" : "" });
+            const expanded = hasChildren && startExpanded(key, node.hasOpenSubtasks);
+            const toggleSpan = taskCell.createSpan({ text: hasChildren ? expanded ? "\u25BC" : "\u25B6" : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${hasChildren ? "cursor:pointer;" : "visibility:hidden;"}`;
             const textSpan = taskCell.createSpan({
               attr: {
@@ -7653,21 +7900,17 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
               e.preventDefault();
               void this.openSource(node.filePath, node.line);
             });
-            const rendered = { row, children: [], expanded: hasChildren };
+            const rendered = { row, children: [], expanded };
+            renderedRows.push({ key, rendered });
             for (const child of node.children) {
-              rendered.children.push(renderDoneNode(child, false));
+              rendered.children.push(renderDoneNode(child, false, [...ancestorKeys, key]));
             }
-            if (hasChildren) {
-              toggleSpan.addEventListener("click", () => {
-                rendered.expanded = !rendered.expanded;
-                toggleSpan.textContent = rendered.expanded ? "\u25BC" : "\u25B6";
-                applyVisibility(rendered, true);
-              });
-            }
+            if (hasChildren)
+              wireToggle(toggleSpan, key, rendered);
             return rendered;
           };
           for (const group of doneGroups) {
-            const rendered = renderDoneNode(group.root, true);
+            const rendered = renderDoneNode(group.root, true, []);
             applyVisibility(rendered, true);
           }
           let totalCards = 0;

@@ -1,19 +1,22 @@
-import { App, ItemView, TFile, WorkspaceLeaf } from "obsidian";
+import { App, ItemView, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import KanbanPlugin from "./main";
 import {
   buildColorCSS,
   buildConfig,
+  clearLeftOpen,
   collectArchivedItems,
   collectItems,
   expandUncountedShorthand,
   formatInlineEmphasis,
   getTargetFilePaths,
+  isLeftOpenText,
   isUncountedChildrenText,
   isUncountedText,
   KanbanConfig,
   linksToHtml,
   moveCheckedCardsToDone,
   normalizeTag,
+  setTaskChecked,
   stampHandDeletedLines,
   stampMissingCreatedDates,
   validateConfig,
@@ -91,10 +94,11 @@ interface EventDates {
 // A node in the open-task tree shown (collapsed by default) under a card row
 // in the "Oldest open tasks" table — either the card itself or one of its
 // (possibly several levels deep) checkbox subtasks. Mirrors DoneNode's shape
-// below, for the analogous "Done this week" tab.
+// below, for the analogous Done tab ("Done <selected range>").
 interface TaskNode {
   filePath: string;
   line: number;
+  text: string; // the line's trimmed raw text — setTaskChecked's stale-row guard
   checked: boolean;
   column: string; // which kanban column(s) this node itself belongs to, "" if none (a plain, non-promoted subtask)
   createdDate: Date | null;
@@ -116,24 +120,39 @@ interface OpenCardRow extends TaskNode {
   ageDate: Date | null;
 }
 
-// A node in the completed-task tree shown on the "Done this week" tab —
+// A node in the completed-task tree shown on the Done tab ("Done <selected range>") —
 // either a top-level card or one of its (possibly several levels deep)
-// subtasks. Once a card qualifies to appear (it or some descendant matched
-// within range), its full subtask tree is included — completed and still-
-// open alike — so the card's actual progress is visible, not just the path
-// down to what was completed. Unmatched nodes (matched=false) render with no
-// day and an unchecked box.
+// checkbox subtasks. Once a card qualifies to appear (it or some descendant
+// matched within range), its full subtask tree is included — completed and
+// still-open alike — so the card's actual progress is visible, not just the
+// path down to what was completed. Unmatched nodes (matched=false) render
+// with no day, and their checkbox shows the line's own state.
 interface DoneNode {
   filePath: string;
   line: number;
+  text: string; // the line's trimmed raw text — setTaskChecked's stale-row guard
   depth: number;
   matched: boolean;
+  // The line's own state: checked, or done within the range. Not the same as
+  // matched — an ancestor shown only for context may itself be done earlier.
+  checked: boolean;
+  // Part of a card moved into the "Archived" callout (see
+  // collectArchivedItems' inCallout): shown, but its checkbox and left-open
+  // circle can't be clicked — a "> "-prefixed callout line isn't where the
+  // board's controls could act on it. A card archived in place stays
+  // editable.
+  readOnly: boolean;
+  // Some descendant (any depth, whether or not it's shown in this tab) is an
+  // unchecked checkbox not marked left open — i.e. the card still has open
+  // work. Rows start expanded only then; otherwise collapsed.
+  hasOpenSubtasks: boolean;
   date: Date | null;
   displayHtml: string;
   children: DoneNode[];
 }
 
 interface DoneGroup {
+  key: string; // the root card's filePath::line
   root: DoneNode;
   maxDate: number;
 }
@@ -189,6 +208,17 @@ function dayLabel(d: Date, today: Date): string {
   if (diffDays === 0) return "Today";
   if (diffDays === 1) return "Yesterday";
   return WEEKDAYS_ABBR[d.getDay()];
+}
+
+// The Done tab's Day column. The tab follows the selected range, which can
+// reach back a year, so only the last week gets dayLabel's words (Today,
+// Yesterday, Mon, ...); anything older shows its date, with the year when it
+// isn't the current one.
+function doneDayLabel(d: Date, today: Date): string {
+  const diffDays = Math.round((today.getTime() - d.getTime()) / 86400000);
+  if (diffDays < 7) return dayLabel(d, today);
+  const md = `${MONTHS_ABBR[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === today.getFullYear() ? md : `${md}, ${d.getFullYear()}`;
 }
 
 // The Saturday that starts d's week (d itself when d is a Saturday) — the
@@ -427,11 +457,17 @@ function cleanTaskText(raw: string): string {
 // the flat "creation"/"completion" event list the trend chart and "new/done
 // this week" tiles are computed from, plus the list of currently open
 // (not-done) top-level cards the tile group + table use.
+//
+// stickyKeys (filePath::line) are cards a checkbox on this page touched (see
+// KanbanStatisticsView.stickyRows): one that is no longer open — checked into
+// Done here — is returned in stickyCards so the Open tab can keep showing
+// it. stickyCards never feeds a count.
 function collectOpenAndEvents(
   items: any[],
   config: KanbanConfig,
-  vaultName: string
-): { events: EventDates[]; openCards: OpenCardRow[] } {
+  vaultName: string,
+  stickyKeys: Set<string>
+): { events: EventDates[]; openCards: OpenCardRow[]; stickyCards: OpenCardRow[] } {
   const events: EventDates[] = [];
 
   // "Open tasks" is a snapshot of current state (openCards below): Done is
@@ -472,7 +508,8 @@ function collectOpenAndEvents(
       events.push({
         key: `${filePath}::${node.line}`,
         createdDate: extractCreatedDate(node.text),
-        doneDate: extractDoneDate(node.text),
+        // Left open means not done — see matchDate in collectDoneGroups.
+        doneDate: isLeftOpenText(node.text) ? null : extractDoneDate(node.text),
         title,
         isOwnCard: isArchivedCard || norms.some((t: string) => config.normKanban.includes(t)),
         checked,
@@ -522,6 +559,7 @@ function collectOpenAndEvents(
         result.push({
           filePath,
           line: s.line,
+          text: s.text,
           checked: isCheckedItemText(s.text),
           column: nodeColumnLabel(s.tags ?? [], config),
           createdDate: extractCreatedDate(s.text),
@@ -585,38 +623,39 @@ function collectOpenAndEvents(
   // (see the comment above) — so a promoted subtask's own exclusion has to be
   // looked up in excludedKeys rather than inferred from this loop's own
   // (nonexistent) recursion.
+  const buildCardRow = (card: any): OpenCardRow => {
+    const kidsExcluded = isUncountedChildrenNode(card.item);
+    const subCounts = countSubs(card.item.subs, kidsExcluded);
+    const createdDate = extractCreatedDate(card.item.text);
+    const children = buildTaskChildren(card.filePath, card.item.subs, kidsExcluded);
+    return {
+      filePath: card.filePath,
+      line: card.item.line,
+      text: card.item.text,
+      checked: card.item.tags.some((t: string) => normalizeTag(t) === config.normDone) || isCheckedItemText(card.item.text),
+      column: nodeColumnLabel(card.item.tags, config),
+      tags: card.item.tags,
+      createdDate,
+      doneDate: extractDoneDate(card.item.text),
+      ageDate: maxSubtaskDoneDate(children) ?? createdDate,
+      displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(card.item.text), vaultName)),
+      children,
+      subCount: subCounts.total,
+      openSubCount: subCounts.open,
+    };
+  };
+
   const openCards: OpenCardRow[] = [];
+  const stickyCards: OpenCardRow[] = [];
   for (const card of items) {
     const key = `${card.filePath}::${card.item.line}`;
+    if (card.archived || isUncountedNode(card.item) || excludedKeys.has(key)) continue;
     const norms = card.item.tags.map(normalizeTag);
-    if (
-      !card.archived &&
-      !norms.some((t) => OPEN_EXCLUDED_TAGS.has(t)) &&
-      !isUncountedNode(card.item) &&
-      !excludedKeys.has(key)
-    ) {
-      const kidsExcluded = isUncountedChildrenNode(card.item);
-      const subCounts = countSubs(card.item.subs, kidsExcluded);
-      const createdDate = extractCreatedDate(card.item.text);
-      const children = buildTaskChildren(card.filePath, card.item.subs, kidsExcluded);
-      openCards.push({
-        filePath: card.filePath,
-        line: card.item.line,
-        checked: false,
-        column: nodeColumnLabel(card.item.tags, config),
-        tags: card.item.tags,
-        createdDate,
-        doneDate: extractDoneDate(card.item.text),
-        ageDate: maxSubtaskDoneDate(children) ?? createdDate,
-        displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(card.item.text), vaultName)),
-        children,
-        subCount: subCounts.total,
-        openSubCount: subCounts.open,
-      });
-    }
+    if (!norms.some((t: string) => OPEN_EXCLUDED_TAGS.has(t))) openCards.push(buildCardRow(card));
+    else if (stickyKeys.has(key)) stickyCards.push(buildCardRow(card));
   }
 
-  return { events, openCards };
+  return { events, openCards, stickyCards };
 }
 
 interface DeletedEvent {
@@ -740,25 +779,33 @@ function buildOpenTotals(
   });
 }
 
-// Builds the "Done this week" tab's card/subtask groups from the already-
+// Builds the Done tab's card/subtask groups from the already-
 // collected `items` tree (same data collectOpenAndEvents works from) — no
 // separate vault fetch needed now that both tabs live in one view. A card
-// qualifies (and is shown, pruned down to just the ancestor chain needed for
-// context plus every node that matches) whenever it or some descendant's ✅
-// done-date stamp falls within [rangeStart, rangeEnd]; a #deleted node is
-// dropped, subtree and all. Siblings with no matching descendant of their own
-// are pruned out — only nodes that matched, or lead to one, survive.
+// qualifies whenever it or some descendant's ✅ done-date stamp falls within
+// [rangeStart, rangeEnd], and is then shown with its full checkbox-subtask
+// tree, checked and unchecked alike — the same rows the Open tasks tab lists
+// under a card. A #deleted node is dropped, subtree and all.
+//
+// stickyKeys (filePath::line) are lines a checkbox on this page touched (see
+// KanbanStatisticsView.stickyRows): such a node is kept even when it no
+// longer matches (e.g. just unchecked), so the row doesn't vanish under the
+// pointer.
 function collectDoneGroups(
   items: any[],
   vaultName: string,
   rangeStart: Date,
-  rangeEnd: Date
+  rangeEnd: Date,
+  stickyKeys: Set<string>
 ): DoneGroup[] {
   const inRange = (d: Date) => d.getTime() >= rangeStart.getTime() && d.getTime() <= rangeEnd.getTime();
 
   const matchDate = (node: { text: string; tags: string[] }): Date | null => {
     if ((node.tags ?? []).some((t: string) => normalizeTag(t) === "deleted")) return null;
     if (isUncountedText(node.text)) return null;
+    // Left open means not done, whatever stale ✅ stamp the line still
+    // carries (e.g. unchecked by hand in the editor, which keeps the stamp).
+    if (isLeftOpenText(node.text)) return null;
     const m = (node.text ?? "").match(/✅(\d{4}-\d{2}-\d{2})/);
     if (!m) return null;
     const date = new Date(m[1] + "T00:00:00");
@@ -779,63 +826,83 @@ function collectDoneGroups(
   };
   for (const card of items) collectChildKeys(card.filePath, card.item.subs);
 
-  // renderDoneNode (below, in render()) shows every node in `children`
-  // unconditionally, so buildChildren only keeps a node when buildNode
-  // confirms it matched itself or has a matching descendant somewhere below
-  // it — everything else (an unmatched sibling with no matching descendant
-  // of its own) is pruned out entirely rather than rendered as a stray
-  // unmatched row. A self-@uncounted subtask can't just be left in with
-  // matched:false the way an ordinary not-yet-done subtask is — it would
-  // still visibly appear as a row. buildChildren drops it as its own row
-  // instead, splicing its own still-countable children into this level, same
-  // flatten-on-exclusion buildTaskChildren uses on the Open tasks tab.
-  // `excluded` here means "an ancestor already carried @uncounted_children"
-  // — it cascades to every descendant via the OR below (same as #deleted's
-  // own filter, just flattening a row out instead of a hard continue), so
-  // buildNode is never reached for anything inside an excluded subtree. Only
-  // the group's own root is exempt from all of this (see the top-level loop
-  // below) — it's the one node with nowhere to flatten to, so an @uncounted
-  // CARD with a matching descendant still shows as an unmatched header row
-  // for that descendant's context, exactly like an ordinary still-open card
-  // already does today.
-  const buildChildren = (filePath: string, subs: any[], excluded: boolean): DoneNode[] => {
-    const result: DoneNode[] = [];
+  // A card's full checkbox-subtask tree, by the same rules as the Open tasks
+  // tab's buildTaskChildren: only checkbox lines become rows; a plain note
+  // bullet is skipped but walked through, so a checkbox nested under it
+  // isn't lost. A line excluded by its own @uncounted is dropped the same
+  // way, its children flattened into this level; everything under an
+  // @uncounted_children line is dropped entirely. `excluded` means "an
+  // ancestor already carried @uncounted_children". `relevant` reports
+  // whether anything in the returned nodes matched the range (or is sticky),
+  // which is what decides whether the card becomes a group at all.
+  const buildChildren = (
+    filePath: string,
+    subs: any[],
+    excluded: boolean,
+    readOnly: boolean,
+    depth: number
+  ): { nodes: DoneNode[]; relevant: boolean } => {
+    const nodes: DoneNode[] = [];
+    let relevant = false;
     for (const sub of subs || []) {
       if ((sub.tags ?? []).some((t: string) => normalizeTag(t) === "deleted")) continue;
-      if (excluded || isUncountedText(sub.text)) {
-        result.push(...buildChildren(filePath, sub.subs, excluded || isUncountedChildrenText(sub.text)));
+      const selfExcluded = excluded || isUncountedText(sub.text);
+      const kidsExcluded = excluded || isUncountedChildrenText(sub.text);
+      if (isCheckboxItemText(sub.text) && !selfExcluded) {
+        const built = buildNode(filePath, sub, readOnly, kidsExcluded, depth);
+        nodes.push(built.node);
+        relevant = relevant || built.relevant;
       } else {
-        const built = buildNode(filePath, sub);
-        if (built) result.push(built);
+        const inner = buildChildren(filePath, sub.subs, kidsExcluded, readOnly, depth);
+        nodes.push(...inner.nodes);
+        relevant = relevant || inner.relevant;
       }
     }
-    return result;
+    return { nodes, relevant };
   };
 
-  // No "am I excluded" parameter: buildChildren above only ever calls this
-  // on a node it has already confirmed isn't itself self- or
-  // ancestor-excluded, and the one direct call site left — the group's own
-  // root, in the top-level loop below — always wants matchDate's normal
-  // (self-check-only) verdict. Only this node's *own* @uncounted_children
-  // matters for what its children see; an ancestor's already-decided
-  // exclusion is handled entirely by buildChildren before this is ever
-  // reached, so it isn't threaded through here at all. Returns null when
-  // neither this node nor anything below it matched — the caller (either
-  // buildChildren or the top-level loop) drops it, which is what prunes
-  // unmatched branches out of the tree.
-  const buildNode = (filePath: string, node: any): DoneNode | null => {
-    const date = matchDate(node);
-    const children = buildChildren(filePath, node.subs, isUncountedChildrenText(node.text));
-    if (!date && children.length === 0) return null;
+  // Open work anywhere below a node, judged on the source tree: an unchecked
+  // checkbox not marked left open. #deleted and #archived lines (an archived
+  // open subtask was left open when its card was archived) are skipped along
+  // with everything under them.
+  const hasOpenWork = (subs: any[]): boolean => {
+    for (const sub of subs || []) {
+      const norms = (sub.tags ?? []).map(normalizeTag);
+      if (norms.includes("deleted") || norms.includes("archived")) continue;
+      if (isCheckboxItemText(sub.text) && !isCheckedItemText(sub.text) && !isLeftOpenText(sub.text)) return true;
+      if (hasOpenWork(sub.subs)) return true;
+    }
+    return false;
+  };
 
+  // One row and its full subtree. matchDate checks only this line itself,
+  // so an @uncounted card is never matched but still shows, as a header row,
+  // when a subtask under it matched — exactly like an ordinary still-open
+  // card does.
+  const buildNode = (
+    filePath: string,
+    node: any,
+    readOnly: boolean,
+    kidsExcluded: boolean,
+    depth: number
+  ): { node: DoneNode; relevant: boolean } => {
+    const date = matchDate(node);
+    const kids = buildChildren(filePath, node.subs, kidsExcluded, readOnly, depth + 1);
     return {
-      filePath,
-      line: node.line,
-      depth: node.hierarchy_level ?? 0,
-      matched: !!date,
-      date,
-      displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(node.text), vaultName)),
-      children,
+      node: {
+        filePath,
+        line: node.line,
+        text: node.text,
+        depth,
+        matched: !!date,
+        checked: !!date || isCheckedItemText(node.text),
+        readOnly,
+        hasOpenSubtasks: hasOpenWork(node.subs),
+        date,
+        displayHtml: formatInlineEmphasis(linksToHtml(cleanTaskText(node.text), vaultName)),
+        children: kids.nodes,
+      },
+      relevant: !!date || kids.relevant || stickyKeys.has(`${filePath}::${node.line}`),
     };
   };
 
@@ -850,12 +917,14 @@ function collectDoneGroups(
     const key = `${card.filePath}::${card.item.line}`;
     if (childKeys.has(key)) continue;
     if ((card.item.tags ?? []).some((t: string) => normalizeTag(t) === "deleted")) continue;
-    const root = buildNode(card.filePath, card.item);
-    if (!root) continue;
-    groups.push({ root, maxDate: maxDateOf(root) });
+    const built = buildNode(card.filePath, card.item, !!(card.archived && card.inCallout), isUncountedChildrenText(card.item.text), 0);
+    if (!built.relevant) continue;
+    groups.push({ key, root: built.node, maxDate: maxDateOf(built.node) });
   }
 
-  groups.sort((a, b) => b.maxDate - a.maxDate);
+  // A sticky group can have no matched node left (maxDate -Infinity), and
+  // -Infinity - -Infinity is NaN, so compare instead of subtracting.
+  groups.sort((a, b) => (a.maxDate === b.maxDate ? 0 : a.maxDate < b.maxDate ? 1 : -1));
   return groups;
 }
 
@@ -1246,6 +1315,27 @@ export class KanbanStatisticsView extends ItemView {
   private refreshPending = false;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Keeps the task tables steady while they're worked through with their
+  // checkboxes (see wireCheckbox in render). A toggle re-renders the page,
+  // and without these the row would drop out of the tab (an open card
+  // checked into Done, a done task unchecked), jump to another place (a
+  // checked subtask makes its card's age 0 days) or vanish into a collapsed
+  // parent. All keys are filePath::line; a toggle never moves a line.
+  // Cleared whenever the tab or the range changes (resetStickyState).
+  //   stickyRows: lines a checkbox here touched — kept in the table even
+  //     once they no longer belong to it.
+  //   stickySortKeys: each top-level row's sort key as of the first toggle,
+  //     so the rows keep their order.
+  //   expandOverrides: expanded/collapsed state of rows, recorded on every
+  //     toggle and every ▶/▼ click, so a re-render doesn't reset it.
+  private stickyRows = new Set<string>();
+  private stickySortKeys = new Map<string, number>();
+  private expandOverrides = new Map<string, boolean>();
+  // The column a card left when it was checked into Done here — where
+  // unchecking it here returns it (see setTaskChecked's reopenColumn). Kept
+  // for the view's lifetime, across tab and range changes.
+  private reopenColumns = new Map<string, string>();
+
   constructor(leaf: WorkspaceLeaf, plugin: KanbanPlugin) {
     super(leaf);
     this.plugin = plugin;
@@ -1281,6 +1371,12 @@ export class KanbanStatisticsView extends ItemView {
 
   async refresh() {
     await this.render();
+  }
+
+  private resetStickyState() {
+    this.stickyRows.clear();
+    this.stickySortKeys.clear();
+    this.expandOverrides.clear();
   }
 
   private scheduleRefresh(delay = 400) {
@@ -1346,6 +1442,8 @@ export class KanbanStatisticsView extends ItemView {
         ["thisYear", "This year"],
         ["last12months", "Last 12 months"],
       ];
+      // Names the Done tab ("Done last 30 days", "Done since Saturday", ...).
+      const rangeLabel = modes.find(([m]) => m === this.rangeMode)![1];
       for (const [mode, label] of modes) {
         const active = this.rangeMode === mode;
         const btn = toggleBar.createEl("button", { text: label });
@@ -1357,6 +1455,7 @@ export class KanbanStatisticsView extends ItemView {
         btn.addEventListener("click", () => {
           if (this.rangeMode === mode) return;
           this.rangeMode = mode;
+          this.resetStickyState();
           this.render();
         });
       }
@@ -1395,7 +1494,7 @@ export class KanbanStatisticsView extends ItemView {
         ...(await collectItems(this.app, paths, config)),
         ...(await collectArchivedItems(this.app, paths, config)),
       ];
-      const { events, openCards } = collectOpenAndEvents(items, config, vaultName);
+      const { events, openCards, stickyCards } = collectOpenAndEvents(items, config, vaultName, this.stickyRows);
       const deletedEvents = await collectDeletedEvents(this.app, paths);
 
       const today = startOfToday();
@@ -1407,7 +1506,9 @@ export class KanbanStatisticsView extends ItemView {
       // every subtask's own creation stamp) so the two tiles stay comparable.
       const newThisWeek = events.filter((e) => e.createdDate && inLast7(e.createdDate) && !e.excludedFromNew && e.isOwnCard).length;
       const doneThisWeek = events.filter((e) => e.doneDate && inLast7(e.doneDate)).length;
-      const agedCards = openCards.filter((c) => c.createdDate);
+      // Cards created today are left out: an age of 0 says nothing yet about
+      // how long work sits open, and would only drag the average down.
+      const agedCards = openCards.filter((c) => c.createdDate && c.createdDate.getTime() < today.getTime());
       const avgAgeDays = agedCards.length
         ? Math.round(agedCards.reduce((sum, c) => sum + (today.getTime() - c.createdDate!.getTime()) / 86400000, 0) / agedCards.length)
         : 0;
@@ -1438,7 +1539,7 @@ export class KanbanStatisticsView extends ItemView {
         "Cards whose creation stamp falls in the last 7 days (today and the 6 days before it) — same card-only counting as Open tasks (a plain subtask's own creation stamp never counts on its own), except a card tagged Done still counts here even though Open tasks never counts it: a card created and finished the same week is legitimately both new and done that week. Only Later, Recurrent, and any Maybe Someday column are excluded."
       );
       tile("Done this week", String(doneThisWeek), "Cards or subtasks whose ✅ done-date stamp falls in the last 7 days (today and the 6 days before it).");
-      tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today − creation date) across open cards (same definition as the Open tasks tile) with a recorded creation date. Cards with no recorded date aren't counted.");
+      tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today − creation date) across open cards (same definition as the Open tasks tile). Cards created today aren't counted, nor are cards with no recorded creation date.");
 
       const layout = buildRangeLayout(this.rangeMode);
       const { buckets } = layout;
@@ -1545,7 +1646,7 @@ export class KanbanStatisticsView extends ItemView {
       const tabBar = container.createDiv();
       tabBar.style.cssText = "display:flex;gap:4px;border:1px solid var(--background-modifier-border);border-radius:6px;padding:2px;margin-bottom:12px;width:fit-content;";
       const tabs: [StatsTab, string][] = [
-        ["done", "Done this week"],
+        ["done", `Done ${rangeLabel.charAt(0).toLowerCase()}${rangeLabel.slice(1)}`],
         ["open", "Oldest open tasks"],
       ];
       for (const [tab, label] of tabs) {
@@ -1559,6 +1660,7 @@ export class KanbanStatisticsView extends ItemView {
         btn.addEventListener("click", () => {
           if (this.activeTab === tab) return;
           this.activeTab = tab;
+          this.resetStickyState();
           this.render();
         });
       }
@@ -1575,16 +1677,121 @@ export class KanbanStatisticsView extends ItemView {
         for (const c of r.children) applyVisibility(c, childrenVisible);
       };
 
-      if (this.activeTab === "open") {
-        const sortedOpen = [...openCards].sort((a, b) => {
-          if (a.ageDate && b.ageDate) return a.ageDate.getTime() - b.ageDate.getTime();
-          if (a.ageDate) return -1;
-          if (b.ageDate) return 1;
-          return a.filePath === b.filePath ? a.line - b.line : a.filePath.localeCompare(b.filePath);
-        });
-        const oldest = sortedOpen.slice(0, 15);
+      // A row's leading mark, shared by both tables: a subtask marked left
+      // open gets the board's struck-through circle (see LEFT OPEN in
+      // kanban.ts) — it's neither done nor pending work — and every other
+      // row a checkbox (see wireCheckbox). The circle takes the checkbox's
+      // width, so task text stays aligned across rows. Like the board's,
+      // clicking it removes the marker (clearLeftOpen): the subtask is open
+      // again, and the re-render shows its checkbox in the circle's place.
+      const appendCheckbox = (
+        cell: HTMLElement,
+        node: { filePath: string; line: number; text: string },
+        checked: boolean,
+        readOnly: boolean,
+        ancestorKeys: string[]
+      ) => {
+        if (!checked && isLeftOpenText(node.text)) {
+          const mark = cell.createSpan({
+            text: "\u2298",
+            attr: { title: readOnly ? "Left open" : "Left open — click to remove the mark" },
+          });
+          mark.style.cssText =
+            "display:inline-block;width:13px;margin:0 6px 0 3px;text-align:center;vertical-align:middle;font-size:1.1em;line-height:1;color:var(--kb-accent);" +
+            `cursor:${readOnly ? "default" : "pointer"};`;
+          if (readOnly) return;
+          let busy = false;
+          mark.addEventListener("click", async () => {
+            if (busy) return;
+            busy = true;
+            holdRowsInPlace(node, ancestorKeys);
+            if (!(await clearLeftOpen(this.app, node.filePath, node.line, node.text))) {
+              new Notice("Couldn't update this task: its line has changed since the page was drawn. The page has been refreshed.");
+            }
+            await this.render();
+          });
+          return;
+        }
+        const cb = cell.createEl("input", { attr: { type: "checkbox" } });
+        cb.checked = checked;
+        wireCheckbox(cb, node, readOnly, ancestorKeys);
+      };
 
-        if (!oldest.length) {
+      // Filled while the active tab's table renders: every row drawn (for
+      // the expanded-state snapshot) and each top-level row's sort key.
+      const renderedRows: { key: string; rendered: RenderedRow }[] = [];
+      const rootSortKeys = new Map<string, number>();
+      const keyOf = (n: { filePath: string; line: number }) => `${n.filePath}::${n.line}`;
+
+      // Before a click on a row's checkbox or left-open circle writes and
+      // re-renders: keeps the row on screen in its place (see stickyRows) —
+      // it stays listed, the rows keep their order and expanded state, and
+      // its ancestors are expanded so it's still visible.
+      const holdRowsInPlace = (node: { filePath: string; line: number }, ancestorKeys: string[]) => {
+        this.stickyRows.add(keyOf(node));
+        for (const [k, v] of rootSortKeys) if (!this.stickySortKeys.has(k)) this.stickySortKeys.set(k, v);
+        for (const r of renderedRows) if (r.rendered.children.length) this.expandOverrides.set(r.key, r.rendered.expanded);
+        for (const a of ancestorKeys) this.expandOverrides.set(a, true);
+      };
+
+      // Shared by both tables: a row's checkbox checks or unchecks its line
+      // the way the board's own controls do (see setTaskChecked — unchecking
+      // also undoes an #archived stamp or a leftover ✅ date), then the page
+      // re-renders with the row held in place (holdRowsInPlace). Disabled
+      // only where there's no line it could act on: a heading card (not a
+      // list item), or anything in a card archived into the note's
+      // "Archived" section (readOnly).
+      const wireCheckbox = (
+        cb: HTMLInputElement,
+        node: { filePath: string; line: number; text: string },
+        readOnly: boolean,
+        ancestorKeys: string[]
+      ) => {
+        const toggleable = !readOnly && /^[-*+]\s/.test(node.text);
+        cb.disabled = !toggleable;
+        cb.style.cssText = `margin-right:6px;vertical-align:middle;cursor:${toggleable ? "pointer" : "default"};`;
+        if (readOnly) cb.title = "In the note's Archived section — can't be changed here";
+        if (!toggleable) return;
+        cb.addEventListener("change", async () => {
+          cb.disabled = true;
+          const key = keyOf(node);
+          holdRowsInPlace(node, ancestorKeys);
+
+          const result = await setTaskChecked(this.app, node.filePath, node.line, node.text, cb.checked, config, this.reopenColumns.get(key) ?? null);
+          if (result.fromColumn) this.reopenColumns.set(key, result.fromColumn);
+          else if (result.ok && !cb.checked) this.reopenColumns.delete(key);
+          if (!result.ok) new Notice("Couldn't update this task: its line has changed since the page was drawn. The page has been refreshed.");
+          await this.render();
+        });
+      };
+
+      // A row's ▶/▼ starting state: the last one recorded for it (see
+      // expandOverrides), else the tab's own default.
+      const startExpanded = (key: string, byDefault: boolean) => this.expandOverrides.get(key) ?? byDefault;
+      const wireToggle = (toggleSpan: HTMLElement, key: string, rendered: RenderedRow) => {
+        toggleSpan.addEventListener("click", () => {
+          rendered.expanded = !rendered.expanded;
+          this.expandOverrides.set(key, rendered.expanded);
+          toggleSpan.textContent = rendered.expanded ? "▼" : "▶";
+          applyVisibility(rendered, true); // this row is visible whenever its own toggle is clickable
+        });
+      };
+      // Sort keys can be ±Infinity (no date), where subtracting gives NaN.
+      const compareNumbers = (x: number, y: number) => (x === y ? 0 : x < y ? -1 : 1);
+
+      if (this.activeTab === "open") {
+        // Oldest first by ageDate (undated last). A card a checkbox here
+        // touched keeps the sort key it had then (see stickySortKeys), and
+        // one checked into Done stays listed (stickyCards).
+        const sortKeyOf = (c: OpenCardRow) =>
+          this.stickySortKeys.get(keyOf(c)) ?? (c.ageDate ? c.ageDate.getTime() : Infinity);
+        const sortedOpen = [...openCards, ...stickyCards].sort(
+          (a, b) =>
+            compareNumbers(sortKeyOf(a), sortKeyOf(b)) ||
+            (a.filePath === b.filePath ? a.line - b.line : a.filePath.localeCompare(b.filePath))
+        );
+        for (const c of sortedOpen) rootSortKeys.set(keyOf(c), sortKeyOf(c));
+        if (!sortedOpen.length) {
           tableWrap.createEl("p", { text: "No open tasks.", attr: { style: "color:var(--kb-text);opacity:.7;" } });
         } else {
           const table = tableWrap.createEl("table");
@@ -1599,10 +1806,10 @@ export class KanbanStatisticsView extends ItemView {
           const SUB_COL_W = "90px";
           const COLUMN_COL_W = "110px";
           const headRow = table.createEl("thead").createEl("tr");
-          for (const label of ["Age (days)", "Task", "Subtasks", "Column", "File"]) {
+          for (const label of ["Age", "Task", "Subtasks", "Column", "File"]) {
             const th = headRow.createEl("th", { text: label });
             th.style.cssText = "text-align:left;padding:8px 10px;border-bottom:2px solid var(--background-modifier-border);white-space:nowrap;";
-            if (label === "Age (days)") {
+            if (label === "Age") {
               th.style.cssText += `width:${AGE_COL_W};min-width:${AGE_COL_W};max-width:${AGE_COL_W};cursor:help;`;
               th.title = "Days since this card was created — or, if a subtask has been completed more recently, days since that completion instead. A card with subtasks still getting checked off isn't stale, however old the card itself is.";
             }
@@ -1612,7 +1819,8 @@ export class KanbanStatisticsView extends ItemView {
           }
           const tbody = table.createEl("tbody");
 
-          const renderTaskNode = (node: TaskNode, depth: number, isRoot: boolean, rootAgeDate?: Date | null): RenderedRow => {
+          const renderTaskNode = (node: TaskNode, depth: number, isRoot: boolean, ancestorKeys: string[], rootAgeDate?: Date | null): RenderedRow => {
+            const key = keyOf(node);
             const row = tbody.createEl("tr");
             row.style.cssText = "border-bottom:1px solid var(--background-modifier-border);";
 
@@ -1630,12 +1838,10 @@ export class KanbanStatisticsView extends ItemView {
 
             const taskCell = row.createEl("td");
             taskCell.style.cssText = `padding:8px 10px 8px ${10 + depth * 18}px;white-space:nowrap;overflow:hidden;`;
-            const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
-            checkboxEl.disabled = true;
-            checkboxEl.checked = isRoot ? false : node.checked;
-            checkboxEl.style.cssText = "margin-right:6px;vertical-align:middle;cursor:default;";
+            appendCheckbox(taskCell, node, node.checked, false, ancestorKeys);
             const hasChildren = node.children.length > 0;
-            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "▶" : "" });
+            const expanded = hasChildren && startExpanded(key, false); // collapsed by default
+            const toggleSpan = taskCell.createSpan({ text: hasChildren ? (expanded ? "▼" : "▶") : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${
               hasChildren ? "cursor:pointer;" : "visibility:hidden;"
             }`;
@@ -1668,34 +1874,63 @@ export class KanbanStatisticsView extends ItemView {
               void this.openSource(node.filePath, node.line);
             });
 
-            const rendered: RenderedRow = { row, children: [], expanded: false };
+            const rendered: RenderedRow = { row, children: [], expanded };
+            renderedRows.push({ key, rendered });
             for (const child of node.children) {
-              rendered.children.push(renderTaskNode(child, depth + 1, false));
+              rendered.children.push(renderTaskNode(child, depth + 1, false, [...ancestorKeys, key]));
             }
 
-            if (hasChildren) {
-              toggleSpan.addEventListener("click", () => {
-                rendered.expanded = !rendered.expanded;
-                toggleSpan.textContent = rendered.expanded ? "▼" : "▶";
-                applyVisibility(rendered, true); // this row is visible whenever its own toggle is clickable
-              });
-            }
+            if (hasChildren) wireToggle(toggleSpan, key, rendered);
 
             return rendered;
           };
 
-          for (const row of oldest) {
-            const rendered = renderTaskNode(row, 0, true, row.ageDate);
-            applyVisibility(rendered, true); // root rows always visible; children start collapsed
+          // Every open card, oldest first, split into age sections by
+          // divider rows: less than a year, half a year, a month and a week
+          // old (calendar months back from today), then cards with no
+          // creation stamp (no age at all, sorted last). A divider is drawn
+          // only between two rows, never above the first one, and an empty
+          // section gets none. Cards a year old or more need no label: they
+          // can only come first.
+          const divider = (text: string) => {
+            const td = tbody.createEl("tr").createEl("td", { text, attr: { colspan: "5" } });
+            td.style.cssText =
+              "padding:16px 10px 4px;font-size:.8em;font-weight:600;color:var(--kb-text);opacity:.65;border-bottom:2px solid var(--background-modifier-border);";
+          };
+          const monthsAgo = (k: number) => new Date(today.getFullYear(), today.getMonth() - k, today.getDate());
+          const ageSections: [string, Date][] = [
+            // Youngest first: a card falls in the first one it is newer than.
+            ["Less than one week old", addDays(today, -7)],
+            ["Less than one month old", monthsAgo(1)],
+            ["Less than half a year old", monthsAgo(6)],
+            ["Less than one year old", monthsAgo(12)],
+          ];
+          // By the row's sort key, not its current age, so a card a toggle
+          // just made younger stays in the section it's still listed in.
+          const sectionOf = (sortKey: number): string | null => {
+            if (sortKey === Infinity) return "No creation date";
+            const hit = ageSections.find(([, after]) => sortKey > after.getTime());
+            return hit ? hit[0] : null;
+          };
+          let prevSection: string | null | undefined; // undefined: no row drawn yet
+          for (const row of sortedOpen) {
+            const rowSection = sectionOf(rootSortKeys.get(keyOf(row))!);
+            if (prevSection !== undefined && rowSection !== null && rowSection !== prevSection) divider(rowSection);
+            prevSection = rowSection;
+            const rendered = renderTaskNode(row, 0, true, [], row.ageDate);
+            applyVisibility(rendered, true); // root rows always visible
           }
         }
       } else {
-        // Always the same fixed rolling 7-day window as the "Done this week"
-        // tile above, regardless of the chart range toggle — otherwise this
-        // tab's own total silently disagreed with the tile whenever the
-        // toggle wasn't set to "Last 7 days" (e.g. the page's default,
-        // "Since Saturday", covers more days than the tile counts).
-        const doneGroups = collectDoneGroups(items, vaultName, weekStart, today);
+        // Follows the range toggle (the tab is named after it), from the
+        // range's first bucket through today — the same span the charts
+        // above cover. The "Done this week" tile stays on the last 7 days.
+        // Newest first by latest done date; a group a checkbox here touched
+        // keeps the sort key it had then (see stickySortKeys).
+        const doneGroups = collectDoneGroups(items, vaultName, buckets[0].start, today, this.stickyRows);
+        const groupSortKey = (g: DoneGroup) => this.stickySortKeys.get(g.key) ?? g.maxDate;
+        doneGroups.sort((a, b) => compareNumbers(groupSortKey(b), groupSortKey(a)));
+        for (const g of doneGroups) rootSortKeys.set(g.key, groupSortKey(g));
 
         if (!doneGroups.length) {
           tableWrap.createEl("p", { text: "No completed tasks in this range.", attr: { style: "color:var(--kb-text);opacity:.7;" } });
@@ -1707,10 +1942,10 @@ export class KanbanStatisticsView extends ItemView {
           // has the longest text — which is what let Task balloon out to most
           // of the row width, pushing Subtasks/File far from the task text.
           table.style.cssText = "width:100%;table-layout:fixed;border-collapse:collapse;color:var(--kb-text);";
-          // Fixed wide enough for "Yesterday" (the longest label dayLabel can
-          // produce) so the column never reflows narrower/wider as different
-          // rows' days change between renders (e.g. switching range mode).
-          const DAY_COL_W = "100px";
+          // Fixed wide enough for "Dec 13, 2025" (the longest label
+          // doneDayLabel can produce) so the column never reflows narrower/
+          // wider as different rows' days change between renders.
+          const DAY_COL_W = "110px";
           const TASK_COL_W = "40%";
           const SUB_COL_W = "90px";
           const headRow = table.createEl("thead").createEl("tr");
@@ -1723,21 +1958,23 @@ export class KanbanStatisticsView extends ItemView {
           }
           const tbody = table.createEl("tbody");
 
-          const renderDoneNode = (node: DoneNode, isRoot: boolean): RenderedRow => {
+          const renderDoneNode = (node: DoneNode, isRoot: boolean, ancestorKeys: string[]): RenderedRow => {
+            const key = keyOf(node);
             const row = tbody.createEl("tr");
             row.style.cssText = "border-bottom:1px solid var(--background-modifier-border);";
 
-            const dayCell = row.createEl("td", { text: node.matched && node.date ? dayLabel(node.date, today) : "—" });
+            const dayCell = row.createEl("td", { text: node.matched && node.date ? doneDayLabel(node.date, today) : "—" });
             dayCell.style.cssText = `padding:8px 10px;white-space:nowrap;vertical-align:top;width:${DAY_COL_W};min-width:${DAY_COL_W};max-width:${DAY_COL_W};`;
 
             const taskCell = row.createEl("td");
             taskCell.style.cssText = `padding:8px 10px 8px ${10 + node.depth * 18}px;white-space:nowrap;overflow:hidden;`;
-            const checkboxEl = taskCell.createEl("input", { attr: { type: "checkbox" } });
-            checkboxEl.disabled = true;
-            checkboxEl.checked = node.matched;
-            checkboxEl.style.cssText = "margin-right:6px;vertical-align:middle;cursor:default;";
+            appendCheckbox(taskCell, node, node.checked, node.readOnly, ancestorKeys);
             const hasChildren = node.children.length > 0;
-            const toggleSpan = taskCell.createSpan({ text: hasChildren ? "▼" : "" });
+            // By default expanded only while the task still has open work
+            // below it (see DoneNode.hasOpenSubtasks; left-open subtasks count
+            // as closed) — a finished card collapses to its own row.
+            const expanded = hasChildren && startExpanded(key, node.hasOpenSubtasks);
+            const toggleSpan = taskCell.createSpan({ text: hasChildren ? (expanded ? "▼" : "▶") : "" });
             toggleSpan.style.cssText = `display:inline-block;width:1.2em;color:var(--kb-accent);user-select:none;${
               hasChildren ? "cursor:pointer;" : "visibility:hidden;"
             }`;
@@ -1765,29 +2002,19 @@ export class KanbanStatisticsView extends ItemView {
               void this.openSource(node.filePath, node.line);
             });
 
-            // Every node left in this tree after collectDoneGroups' pruning
-            // either matched itself or leads to one, so start fully expanded
-            // — nothing in it is irrelevant, and requiring a click per level
-            // to reveal a subtask done in the period defeats the point of
-            // the tab. The toggle still lets someone collapse it back down.
-            const rendered: RenderedRow = { row, children: [], expanded: hasChildren };
+            const rendered: RenderedRow = { row, children: [], expanded };
+            renderedRows.push({ key, rendered });
             for (const child of node.children) {
-              rendered.children.push(renderDoneNode(child, false));
+              rendered.children.push(renderDoneNode(child, false, [...ancestorKeys, key]));
             }
 
-            if (hasChildren) {
-              toggleSpan.addEventListener("click", () => {
-                rendered.expanded = !rendered.expanded;
-                toggleSpan.textContent = rendered.expanded ? "▼" : "▶";
-                applyVisibility(rendered, true);
-              });
-            }
+            if (hasChildren) wireToggle(toggleSpan, key, rendered);
 
             return rendered;
           };
 
           for (const group of doneGroups) {
-            const rendered = renderDoneNode(group.root, true);
+            const rendered = renderDoneNode(group.root, true, []);
             applyVisibility(rendered, true);
           }
 
