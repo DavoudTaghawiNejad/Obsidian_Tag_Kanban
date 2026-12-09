@@ -1381,18 +1381,25 @@ function findParentCandidates(lines, filePath, config) {
     return e.item.subs.some((s) => !isDeletedItem(s) && !isArchivedItem(s)) || norms.some((t) => config.normProject.includes(t));
   });
 }
+function docPathFor(docName) {
+  return `${sanitizeDocTitle(docName).replace(/\.md$/i, "")}.md`;
+}
+function findExistingDoc(app, docName) {
+  const wantedPath = docPathFor(docName);
+  const exact = app.vault.getAbstractFileByPath(wantedPath);
+  if (exact instanceof import_obsidian.TFile)
+    return exact;
+  const wantedLower = wantedPath.toLowerCase();
+  return app.vault.getMarkdownFiles().find((f) => f.path.toLowerCase() === wantedLower) ?? null;
+}
 async function addNewItem(app, columnTag, userText, dateStr, config, notesText = "", docName = "", defaultDocName = "", uncounted = false) {
   try {
     if (!userText?.trim())
       return false;
     let cardText = userText.trim();
     const docTitle = sanitizeDocTitle(docName.trim() || cardText);
-    const wantedPath = `${docTitle.replace(/\.md$/i, "")}.md`;
-    let projFile = app.vault.getAbstractFileByPath(wantedPath);
-    if (!projFile) {
-      const wantedLower = wantedPath.toLowerCase();
-      projFile = app.vault.getMarkdownFiles().find((f) => f.path.toLowerCase() === wantedLower) ?? null;
-    }
+    const wantedPath = docPathFor(docTitle);
+    let projFile = findExistingDoc(app, docTitle);
     const wasNew = !projFile;
     if (!projFile) {
       await ensureParentFolder(app, wantedPath);
@@ -2132,6 +2139,7 @@ function docNameFieldHtml() {
     <div style="display:flex;gap:6px;">
       <input id="k-doc-name" type="text" style="${inputStyle()}margin-bottom:0;flex:1;">
       <button type="button" id="k-doc-browse" title="Browse notes" style="${docBrowseBtnStyle()}">&#9662;</button>
+      <button type="button" id="k-doc-new" style="${docBrowseBtnStyle()}white-space:nowrap;">+ New</button>
     </div>
     <div id="k-doc-spacer" style="height:0;"></div>
   </div>`;
@@ -2332,8 +2340,8 @@ var DocSuggest = class extends import_obsidian.AbstractInputSuggest {
     this.matches = /* @__PURE__ */ new Map();
     this.limit = 7;
   }
-  // Suppresses Obsidian's automatic open-on-focus/open-on-type behavior; the
-  // popover only actually renders once something explicitly flips this (arrow
+  // Suppresses Obsidian's automatic open-on-focus behavior; the popover only
+  // actually renders once something explicitly flips this (typing, arrow
   // keys, Tab, or the browse button — see wireDocNameField) and calls open().
   get enabled() {
     return this._enabled;
@@ -2384,9 +2392,27 @@ var DocSuggest = class extends import_obsidian.AbstractInputSuggest {
 function wireDocNameField(app, dialog, defaultDocName, onEnter, close, setEscapeHandler) {
   const docNameInput = dialog.querySelector("#k-doc-name");
   const browseBtn = dialog.querySelector("#k-doc-browse");
+  const newBtn = dialog.querySelector("#k-doc-new");
   const spacer = dialog.querySelector("#k-doc-spacer");
   const docSuggest = new DocSuggest(app, docNameInput);
   docNameInput.value = defaultDocName;
+  const updateNewBtn = () => {
+    const name = docNameInput.value.trim();
+    const blank = !sanitizeDocTitle(name);
+    const exists = !blank && !!findExistingDoc(app, name);
+    newBtn.disabled = blank || exists;
+    newBtn.style.opacity = newBtn.disabled ? ".4" : "";
+    newBtn.style.cursor = newBtn.disabled ? "default" : "pointer";
+    newBtn.title = blank ? "Type a document name" : exists ? "A note with this name already exists" : "Create a new note with this name and add the card to it";
+  };
+  updateNewBtn();
+  newBtn.addEventListener("click", () => {
+    if (newBtn.disabled)
+      return;
+    docSuggest.enabled = false;
+    docSuggest.close();
+    onEnter();
+  });
   docSuggest.onEnabledChange = (open) => {
     spacer.style.height = open ? "300px" : "0";
   };
@@ -2410,8 +2436,17 @@ function wireDocNameField(app, dialog, defaultDocName, onEnter, close, setEscape
   docNameInput.addEventListener("blur", () => {
     docSuggest.enabled = false;
   });
-  docNameInput.addEventListener("input", () => {
+  docNameInput.addEventListener("input", (e) => {
     navigated = false;
+    updateNewBtn();
+    if (!e.isTrusted)
+      return;
+    if (docNameInput.value.trim()) {
+      reveal();
+    } else {
+      docSuggest.enabled = false;
+      docSuggest.close();
+    }
   });
   docNameInput.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {

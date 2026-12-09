@@ -2034,6 +2034,24 @@ function findParentCandidates(lines: string[], filePath: string, config: KanbanC
   });
 }
 
+// The vault path addNewItem writes a card into for a typed document name.
+function docPathFor(docName: string): string {
+  return `${sanitizeDocTitle(docName).replace(/\.md$/i, "")}.md`;
+}
+
+// The note a typed document name resolves to, if it already exists. Case-
+// insensitive: a bare Enter (no exact suggestion picked) should still land
+// in an existing note that only differs by case, rather than creating a
+// near-duplicate file. Shared with the "+ New" button (wireDocNameField) so
+// its idea of "already exists" is exactly what addNewItem will do.
+function findExistingDoc(app: App, docName: string): TFile | null {
+  const wantedPath = docPathFor(docName);
+  const exact = app.vault.getAbstractFileByPath(wantedPath);
+  if (exact instanceof TFile) return exact;
+  const wantedLower = wantedPath.toLowerCase();
+  return app.vault.getMarkdownFiles().find((f) => f.path.toLowerCase() === wantedLower) ?? null;
+}
+
 async function addNewItem(
   app: App,
   columnTag: string,
@@ -2055,16 +2073,8 @@ async function addNewItem(
     // departure from the default monthly/column doc — that default doc isn't
     // a "project" just because it happened to be created just now.
     const docTitle = sanitizeDocTitle(docName.trim() || cardText);
-    const wantedPath = `${docTitle.replace(/\.md$/i, "")}.md`;
-
-    // Case-insensitive match: a bare Enter (no exact suggestion picked)
-    // should still land in an existing note that only differs by case,
-    // rather than creating a near-duplicate file.
-    let projFile = app.vault.getAbstractFileByPath(wantedPath) as TFile | null;
-    if (!projFile) {
-      const wantedLower = wantedPath.toLowerCase();
-      projFile = app.vault.getMarkdownFiles().find((f) => f.path.toLowerCase() === wantedLower) ?? null;
-    }
+    const wantedPath = docPathFor(docTitle);
+    let projFile = findExistingDoc(app, docTitle);
     const wasNew = !projFile;
     if (!projFile) {
       await ensureParentFolder(app, wantedPath);
@@ -3252,6 +3262,7 @@ function docNameFieldHtml() {
     <div style="display:flex;gap:6px;">
       <input id="k-doc-name" type="text" style="${inputStyle()}margin-bottom:0;flex:1;">
       <button type="button" id="k-doc-browse" title="Browse notes" style="${docBrowseBtnStyle()}">&#9662;</button>
+      <button type="button" id="k-doc-new" style="${docBrowseBtnStyle()}white-space:nowrap;">+ New</button>
     </div>
     <div id="k-doc-spacer" style="height:0;"></div>
   </div>`;
@@ -3492,8 +3503,8 @@ class DocSuggest extends AbstractInputSuggest<TFile> {
   // actually opening or closing, rather than guessing at its real height.
   onEnabledChange: ((enabled: boolean) => void) | null = null;
   private _enabled = false;
-  // Suppresses Obsidian's automatic open-on-focus/open-on-type behavior; the
-  // popover only actually renders once something explicitly flips this (arrow
+  // Suppresses Obsidian's automatic open-on-focus behavior; the popover only
+  // actually renders once something explicitly flips this (typing, arrow
   // keys, Tab, or the browse button — see wireDocNameField) and calls open().
   get enabled(): boolean { return this._enabled; }
   set enabled(v: boolean) {
@@ -3550,14 +3561,38 @@ class DocSuggest extends AbstractInputSuggest<TFile> {
 // Shared by showInputDialog/showDateDialog's always-visible "Insert into
 // document" field: prepopulated with the computed default (the monthly/column
 // doc a card would land in anyway), with the native file-suggest popover
-// gated to open only on explicit request (arrow keys, Tab, or the browse
-// button) rather than on every keystroke or on focus.
+// opening as soon as the user types (filtered by what's typed), or on arrow
+// keys, Tab, or the browse button — but not merely on focus. The "+ New"
+// button beside it submits the dialog into a new note named as typed; it's
+// disabled while the name is blank or already names an existing note.
 function wireDocNameField(app: App, dialog: HTMLElement, defaultDocName: string, onEnter: () => void, close: () => void, setEscapeHandler: (fn: () => void) => void): () => string {
   const docNameInput = dialog.querySelector("#k-doc-name") as HTMLInputElement;
   const browseBtn = dialog.querySelector("#k-doc-browse") as HTMLButtonElement;
+  const newBtn = dialog.querySelector("#k-doc-new") as HTMLButtonElement;
   const spacer = dialog.querySelector("#k-doc-spacer") as HTMLElement;
   const docSuggest = new DocSuggest(app, docNameInput);
   docNameInput.value = defaultDocName;
+
+  const updateNewBtn = () => {
+    const name = docNameInput.value.trim();
+    const blank = !sanitizeDocTitle(name);
+    const exists = !blank && !!findExistingDoc(app, name);
+    newBtn.disabled = blank || exists;
+    newBtn.style.opacity = newBtn.disabled ? ".4" : "";
+    newBtn.style.cursor = newBtn.disabled ? "default" : "pointer";
+    newBtn.title = blank
+      ? "Type a document name"
+      : exists
+        ? "A note with this name already exists"
+        : "Create a new note with this name and add the card to it";
+  };
+  updateNewBtn();
+  newBtn.addEventListener("click", () => {
+    if (newBtn.disabled) return;
+    docSuggest.enabled = false;
+    docSuggest.close();
+    onEnter();
+  });
 
   // Reserves real layout space for up to 7 suggestion rows (some two-line,
   // for files outside the vault root) so the popover — which renders as an
@@ -3597,7 +3632,19 @@ function wireDocNameField(app: App, dialog: HTMLElement, defaultDocName: string,
     reveal();
   });
   docNameInput.addEventListener("blur", () => { docSuggest.enabled = false; });
-  docNameInput.addEventListener("input", () => { navigated = false; });
+  docNameInput.addEventListener("input", (e) => {
+    navigated = false;
+    updateNewBtn();
+    // DocSuggest.selectSuggestion dispatches a synthetic "input" after
+    // filling the field; reopening on that would pop the list straight back up.
+    if (!e.isTrusted) return;
+    if (docNameInput.value.trim()) {
+      reveal();
+    } else {
+      docSuggest.enabled = false;
+      docSuggest.close();
+    }
+  });
   // Capture phase so this runs before Obsidian's own suggest-popover key
   // handling.
   docNameInput.addEventListener("keydown", (e) => {
