@@ -1291,42 +1291,122 @@ export function formatInlineEmphasis(text: string, baseWeight = 400): string {
 
 // ─── LINK CONVERSION ─────────────────────────────────────────────────────────
 
+// A link shown as its own text (wiki links, markdown links, Shortcuts links)
+// vs. a bare web URL, which is shown only as a compact 🔗 badge.
+const TEXT_LINK_STYLE = "color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;";
+const BADGE_LINK_STYLE = "display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--kb-link);color:var(--kb-link);text-decoration:none;font-size:.8em;line-height:1.6;vertical-align:middle;";
+
+// Schemes opened outside Obsidian. shortcuts:// is Apple Shortcuts' URL
+// scheme (shortcuts://run-shortcut?name=…), handed to the OS the same way
+// an https link is.
+const EXTERNAL_URL_RE = /^(?:https?|shortcuts):\/\//i;
+
+// A web address written without a scheme: www.example.com, example.com/page,
+// example.com:8080?q=1 — a dotted host name ending in an alphabetic TLD.
+const SCHEMELESS_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i;
+
+// The URL a markdown link's destination opens, or null when it isn't an
+// external address. A scheme-less host ([site](www.example.com)) opens as
+// https://…, except one ending in ".md": that is a note's file name
+// ([x](Note.md)), not a site, and markdown links never open notes.
+function markdownLinkUrl(target: string): string | null {
+  if (EXTERNAL_URL_RE.test(target)) return target;
+  if (SCHEMELESS_HOST_RE.test(target) && !/\.md(?:[?#]|$)/i.test(target)) return `https://${target}`;
+  return null;
+}
+
+// For a double-quoted attribute value. "*" and "_" become character
+// references too: every caller runs formatInlineEmphasis over linksToHtml's
+// output, whose *…* / _…_ patterns would otherwise match inside an href
+// (e.g. file=_inbox_.md) and inject an <em> tag into it. The DOM decodes the
+// references, so getAttribute("href") still returns the plain URL.
+function escapeAttr(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\*/g, "&#42;")
+    .replace(/_/g, "&#95;");
+}
+
+function escapeText(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function safeDecode(s: string): string {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+// The board intercepts these (onObsidianLinkClick) and opens the file via
+// app.workspace.openLinkText rather than the OS protocol handler.
+function obsidianOpenHref(vaultName: string, filePath: string, section: string): string {
+  let href = `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(filePath)}`;
+  if (section) href += `&section=${encodeURIComponent(section)}`;
+  return href;
+}
+
+// Visible text for a bare shortcuts:// URL: the shortcut's own name when the
+// URL carries one (run-shortcut?name=Morning%20Routine → "Morning Routine"),
+// otherwise the URL itself (e.g. shortcuts://gallery).
+function shortcutLabel(url: string): string {
+  const m = url.match(/[?&]name=([^&#]*)/);
+  const name = m ? safeDecode(m[1].replace(/\+/g, " ")).trim() : "";
+  return name || url;
+}
+
 export function linksToHtml(text: string, vaultName: string): string {
-  // 1. Wiki links  [[Note]]  [[Note#Section]]  [[Note|Alias]]
+  // Each generated <a> is parked behind a placeholder until every pass has
+  // run, so a later pass never rescans an earlier one's output — e.g. the
+  // bare-URL pass re-linking the URL inside a markdown link's title or label.
+  const parked: string[] = [];
+  const park = (html: string) => `\u0000${parked.push(html) - 1}\u0000`;
+
+  // 1. Markdown links  [label](https://…)  [label](shortcuts://…)
+  //    [label](www.example.com)  [label](<https://…>)
+  //    External targets only (see markdownLinkUrl): any other destination
+  //    ([x](Note.md), [x](mailto:…), [x](#heading), …) is left as plain
+  //    text — vault notes are linked with [[wiki links]] (pass 2).
+  //    Runs before wiki links: a label can't contain "]", so it can never
+  //    swallow a whole [[…]].
+  text = text.replace(
+    /\[([^\]]+)\]\((?:<([^<>\n]+)>|([^()\s]+))\)/g,
+    (match: string, label: string, bracketed: string | undefined, plain: string | undefined) => {
+      const target = markdownLinkUrl((bracketed ?? plain ?? "").trim());
+      if (!target) return match;
+      const url = escapeAttr(target);
+      return park(`<a href="${url}" target="_blank" rel="noopener" title="${url}" style="${TEXT_LINK_STYLE}">${label}</a>`);
+    }
+  );
+
+  // 2. Wiki links  [[Note]]  [[Note#Section]]  [[Note|Alias]]
   text = text.replace(
     /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
     (_, path: string, alias: string) => {
       let filePath = path.includes("#") ? path.split("#")[0] : path;
       if (!filePath.endsWith(".md")) filePath += ".md";
       const section = path.includes("#") ? path.split("#")[1] : "";
-      let href = `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(filePath)}`;
-      if (section) href += `&section=${encodeURIComponent(section)}`;
+      const href = escapeAttr(obsidianOpenHref(vaultName, filePath, section));
       const noteName = filePath.split("/").pop()!.replace(/\.md$/, "");
-      const label = (alias || noteName)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-      return `<a href="${href}" style="color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;">${label}</a>`;
+      return park(`<a href="${href}" style="${TEXT_LINK_STYLE}">${escapeText(alias || noteName)}</a>`);
     }
   );
 
-  // 2. Markdown links  [label](url)
+  // 3. Bare URLs — both <…> autolinks (the <> are dropped) and plain URLs.
+  //    A web URL becomes a 🔗 badge; a Shortcuts URL becomes text (shortcutLabel).
   text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
-    (_, label: string, url: string) => {
-      const title = label.replace(/"/g, "&quot;");
-      return `<a href="${url}" target="_blank" rel="noopener" title="${title}" style="display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--kb-link);color:var(--kb-link);text-decoration:none;font-size:.8em;line-height:1.6;vertical-align:middle;">🔗</a>`;
+    /<((?:https?|shortcuts):\/\/[^\s<>"\u0000]+)>|((?:https?|shortcuts):\/\/[^\s<>"\u0000]+)/gi,
+    (_, bracketed: string | undefined, bare: string | undefined) => {
+      const url = (bracketed ?? bare)!;
+      const attr = escapeAttr(url);
+      if (/^shortcuts:/i.test(url)) {
+        return park(`<a href="${attr}" target="_blank" rel="noopener" title="${attr}" style="${TEXT_LINK_STYLE}">${escapeText(shortcutLabel(url))}</a>`);
+      }
+      return park(`<a href="${attr}" target="_blank" rel="noopener" title="${attr}" style="${BADGE_LINK_STYLE}">🔗</a>`);
     }
   );
 
-  // 3. Bare URLs — handles both <https://…> autolinks (strips the <>) and plain URLs
-  text = text.replace(/<(https?:\/\/[^\s<>"]+)>|(?<!href=")(https?:\/\/[^\s<>"]+)/g, (_, bracketed, bare) => {
-    const url = bracketed ?? bare;
-    const title = url.replace(/"/g, "&quot;");
-    return `<a href="${url}" target="_blank" rel="noopener" title="${title}" style="display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--kb-link);color:var(--kb-link);text-decoration:none;font-size:.8em;line-height:1.6;vertical-align:middle;">🔗</a>`;
-  });
-
-  return text;
+  return text.replace(/\u0000(\d+)\u0000/g, (_, i: string) => parked[Number(i)]);
 }
 
 // ─── CHECKBOX / BULLET RENDERING ─────────────────────────────────────────────
@@ -6069,7 +6149,7 @@ function createCardHTML(
   const bodyHTML = hasSubs
     ? `<div style="position:relative;">
          <div class="card-title" style="${titleStyle}cursor:pointer;"
-              onclick="this.closest('.kanban-card').querySelector('details').toggleAttribute('open')">
+              onclick="if(event.target.closest('a'))return;this.closest('.kanban-card').querySelector('details').toggleAttribute('open')">
            ${titleSpacer}${mainContent}
            <span class="kb-expand-arrow" style="position:absolute;top:6px;right:2px;font-size:1.1em;line-height:1;color:var(--kb-accent);user-select:none;">${isExpanded ? "▲" : "▼"}</span>
          </div>
@@ -7615,6 +7695,9 @@ export function attachListeners(
   function onParentLinkClick(e: MouseEvent) {
     const link = (e.target as Element).closest(".kb-parent-link") as HTMLElement | null;
     if (!link) return;
+    // A link inside the preview text (e.g. a markdown or Shortcuts link)
+    // opens its own target instead of also jumping to the parent card.
+    if ((e.target as Element).closest("a")) return;
     e.stopImmediatePropagation(); // don't let onCardClick's own handling (later in the listener list) override the highlight/scroll below
     const row = link.closest(".kb-parent-row") as HTMLElement | null;
     if (!row) return;

@@ -907,7 +907,54 @@ function formatInlineEmphasis(text, baseWeight = 400) {
   text = text.replace(/(?<![\w_])_([^_\n<]+?)_(?![\w_])/g, (_, inner) => `<em style="color:var(--kb-italic-underscore-color);">${inner}</em>`);
   return text;
 }
+var TEXT_LINK_STYLE = "color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;";
+var BADGE_LINK_STYLE = "display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--kb-link);color:var(--kb-link);text-decoration:none;font-size:.8em;line-height:1.6;vertical-align:middle;";
+var EXTERNAL_URL_RE = /^(?:https?|shortcuts):\/\//i;
+var SCHEMELESS_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i;
+function markdownLinkUrl(target) {
+  if (EXTERNAL_URL_RE.test(target))
+    return target;
+  if (SCHEMELESS_HOST_RE.test(target) && !/\.md(?:[?#]|$)/i.test(target))
+    return `https://${target}`;
+  return null;
+}
+function escapeAttr(s) {
+  return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\*/g, "&#42;").replace(/_/g, "&#95;");
+}
+function escapeText(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+function obsidianOpenHref(vaultName, filePath, section) {
+  let href = `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(filePath)}`;
+  if (section)
+    href += `&section=${encodeURIComponent(section)}`;
+  return href;
+}
+function shortcutLabel(url) {
+  const m = url.match(/[?&]name=([^&#]*)/);
+  const name = m ? safeDecode(m[1].replace(/\+/g, " ")).trim() : "";
+  return name || url;
+}
 function linksToHtml(text, vaultName) {
+  const parked = [];
+  const park = (html) => `\0${parked.push(html) - 1}\0`;
+  text = text.replace(
+    /\[([^\]]+)\]\((?:<([^<>\n]+)>|([^()\s]+))\)/g,
+    (match, label, bracketed, plain) => {
+      const target = markdownLinkUrl((bracketed ?? plain ?? "").trim());
+      if (!target)
+        return match;
+      const url = escapeAttr(target);
+      return park(`<a href="${url}" target="_blank" rel="noopener" title="${url}" style="${TEXT_LINK_STYLE}">${label}</a>`);
+    }
+  );
   text = text.replace(
     /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
     (_, path, alias) => {
@@ -915,27 +962,23 @@ function linksToHtml(text, vaultName) {
       if (!filePath.endsWith(".md"))
         filePath += ".md";
       const section = path.includes("#") ? path.split("#")[1] : "";
-      let href = `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(filePath)}`;
-      if (section)
-        href += `&section=${encodeURIComponent(section)}`;
+      const href = escapeAttr(obsidianOpenHref(vaultName, filePath, section));
       const noteName = filePath.split("/").pop().replace(/\.md$/, "");
-      const label = (alias || noteName).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-      return `<a href="${href}" style="color:var(--kb-link);text-decoration:underline dotted;text-underline-offset:2px;">${label}</a>`;
+      return park(`<a href="${href}" style="${TEXT_LINK_STYLE}">${escapeText(alias || noteName)}</a>`);
     }
   );
   text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
-    (_, label, url) => {
-      const title = label.replace(/"/g, "&quot;");
-      return `<a href="${url}" target="_blank" rel="noopener" title="${title}" style="display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--kb-link);color:var(--kb-link);text-decoration:none;font-size:.8em;line-height:1.6;vertical-align:middle;">\u{1F517}</a>`;
+    /<((?:https?|shortcuts):\/\/[^\s<>"\u0000]+)>|((?:https?|shortcuts):\/\/[^\s<>"\u0000]+)/gi,
+    (_, bracketed, bare) => {
+      const url = bracketed ?? bare;
+      const attr = escapeAttr(url);
+      if (/^shortcuts:/i.test(url)) {
+        return park(`<a href="${attr}" target="_blank" rel="noopener" title="${attr}" style="${TEXT_LINK_STYLE}">${escapeText(shortcutLabel(url))}</a>`);
+      }
+      return park(`<a href="${attr}" target="_blank" rel="noopener" title="${attr}" style="${BADGE_LINK_STYLE}">\u{1F517}</a>`);
     }
   );
-  text = text.replace(/<(https?:\/\/[^\s<>"]+)>|(?<!href=")(https?:\/\/[^\s<>"]+)/g, (_, bracketed, bare) => {
-    const url = bracketed ?? bare;
-    const title = url.replace(/"/g, "&quot;");
-    return `<a href="${url}" target="_blank" rel="noopener" title="${title}" style="display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--kb-link);color:var(--kb-link);text-decoration:none;font-size:.8em;line-height:1.6;vertical-align:middle;">\u{1F517}</a>`;
-  });
-  return text;
+  return text.replace(/\u0000(\d+)\u0000/g, (_, i) => parked[Number(i)]);
 }
 function renderCheckbox(text, opts = {}) {
   const {
@@ -4083,7 +4126,7 @@ function createCardHTML(item, isMulti, currentNorm, config, vaultName) {
   const titleSpacer = showLeaveOpen ? `<span aria-hidden="true" class="kb-leave-open-spacer" style="float:right;width:18px;height:${TITLE_LINE_H}em;"></span>` : iconSpacer(18);
   const bodyHTML = hasSubs ? `<div style="position:relative;">
          <div class="card-title" style="${titleStyle}cursor:pointer;"
-              onclick="this.closest('.kanban-card').querySelector('details').toggleAttribute('open')">
+              onclick="if(event.target.closest('a'))return;this.closest('.kanban-card').querySelector('details').toggleAttribute('open')">
            ${titleSpacer}${mainContent}
            <span class="kb-expand-arrow" style="position:absolute;top:6px;right:2px;font-size:1.1em;line-height:1;color:var(--kb-accent);user-select:none;">${isExpanded ? "\u25B2" : "\u25BC"}</span>
          </div>
@@ -5192,6 +5235,8 @@ function attachListeners(boardEl, config, app, refresh) {
   function onParentLinkClick(e) {
     const link = e.target.closest(".kb-parent-link");
     if (!link)
+      return;
+    if (e.target.closest("a"))
       return;
     e.stopImmediatePropagation();
     const row = link.closest(".kb-parent-row");
