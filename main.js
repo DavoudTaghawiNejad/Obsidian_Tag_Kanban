@@ -7675,8 +7675,14 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
       const totalOpen = openCards.length;
       const newThisWeek = events.filter((e) => e.createdDate && inLast7(e.createdDate) && !e.excludedFromNew && e.isOwnCard).length;
       const doneThisWeek = events.filter((e) => e.doneDate && inLast7(e.doneDate)).length;
-      const agedCards = openCards.filter((c) => c.createdDate && c.createdDate.getTime() < today.getTime());
-      const avgAgeDays = agedCards.length ? Math.round(agedCards.reduce((sum, c) => sum + (today.getTime() - c.createdDate.getTime()) / 864e5, 0) / agedCards.length) : 0;
+      const isProjectCard = (c) => c.tags.some((t) => config.normProject.includes(normalizeTag(t)));
+      const projectCards = openCards.filter(isProjectCard);
+      const createdToday = openCards.filter((c) => !isProjectCard(c) && c.createdDate && c.createdDate.getTime() >= today.getTime());
+      const undatedCards = openCards.filter((c) => !isProjectCard(c) && !c.createdDate);
+      const averagedCards = openCards.filter((c) => !isProjectCard(c) && c.createdDate && c.createdDate.getTime() < today.getTime());
+      const avgAgeDays = averagedCards.length ? String(Math.round(averagedCards.reduce((sum, c) => sum + (today.getTime() - c.createdDate.getTime()) / 864e5, 0) / averagedCards.length)) : "\u2014";
+      const projectColumnNames = config.kanban.filter((k) => config.normProject.includes(normalizeTag(k))).map(columnLabel).join(", ");
+      const avgAgeExplain = `Average of (today \u2212 creation date) over ${averagedCards.length} of the ${openCards.length} open cards listed in Oldest open tasks. Left out: ${projectCards.length} in a project column${projectColumnNames ? ` (${projectColumnNames})` : ""}, ${createdToday.length} created today, ${undatedCards.length} with no creation date.`;
       const tileRow = container.createDiv();
       tileRow.style.cssText = "display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px;";
       const tile = (label, value, explain) => {
@@ -7704,7 +7710,7 @@ var KanbanStatisticsView = class extends import_obsidian3.ItemView {
         "Cards whose creation stamp falls in the last 7 days (today and the 6 days before it) \u2014 same card-only counting as Open tasks (a plain subtask's own creation stamp never counts on its own), except a card tagged Done still counts here even though Open tasks never counts it: a card created and finished the same week is legitimately both new and done that week. Only Later, Recurrent, and any Maybe Someday column are excluded."
       );
       tile("Done this week", String(doneThisWeek), "Cards or subtasks whose \u2705 done-date stamp falls in the last 7 days (today and the 6 days before it).");
-      tile("Avg. age of open (days)", String(avgAgeDays), "Average of (today \u2212 creation date) across open cards (same definition as the Open tasks tile). Cards created today aren't counted, nor are cards with no recorded creation date.");
+      tile("Avg. age of open (days)", avgAgeDays, avgAgeExplain);
       const layout = buildRangeLayout(this.rangeMode);
       const { buckets } = layout;
       const createdDates = events.filter((e) => !e.excludedFromNew && e.isOwnCard).map((e) => e.createdDate);
